@@ -18,9 +18,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The runtime is compiled on the player's PC during the setup, so the AppImage build alone would not see a compile
+  # error in it: upstream's compile gate (dkb-linux.yml) builds every runtime file without game files first.
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch refs
+        run: sh tools/fetch_refs.sh
+      - name: Fetch the release toolchain
+        run: python tools/make_release_linux.py --fetch-toolchain --out build/ci-toolchain
+      - name: Runtime library stays layout-neutral
+        run: python tests/layout_neutral_runtime_test.py
+      - name: Compile gate
+        run: |
+          python tools/ci/compile_gate.py \
+            --cc build/ci-toolchain/llvm/bin/clang \
+            --sysroot build/ci-toolchain/llvm/sysroot \
+            --deps build/ci-toolchain/runtime/deps \
+            --undefined \
+            --out build/ci-gate
+
   appimage:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    needs: [gate]
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -46,7 +74,9 @@ jobs:
         run: |
           python tests/device_profile_test.py --cc clang
           python tests/menu_text_de_test.py --cc clang
+          python tests/linux_tune_test.py --cc clang
           python -m pytest -q tests/installer_power_test.py tests/installer_update_test.py tests/installer_launch_test.py tests/installer_device_test.py
+          python -m pytest -q tests/installer_gui_test.py -k Catalog
       # The AppImage as upstream's dkb-release.yml builds it: the pinned toolchain, then the folder in the pinned
       # container, with the fork's file name
       - name: Fetch refs
