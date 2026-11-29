@@ -120,12 +120,72 @@ def hours_minutes(seconds):
     return minutes // 60, minutes % 60
 
 
-def play(dest, popen=subprocess.Popen):
-    """Starts the game from its folder; the process (the window waits for it, so Steam sees the game run)."""
+# Safe mode, offered after the game ended with an error: the settings behind the crashes and device losses reported
+# on AMD under Linux, and every experimental one this fork turns on by default, back at their safest values for one
+# run. Environment variables win over dkb.ini and the device profile (runtime/cfg.c), so nothing in the player's
+# settings file changes: replay threads off (upstream turned them on for RADV in 0.5.4; the RADV hangs of its #99,
+# #122, #198 and #204 are still open), no frame generation, the game's own upscaler instead of FSR 3.1 or 4, Mesa's
+# submit thread and the Steam Deck's peak GPU clock left to the driver (runtime/vk_linux_tune.c).
+SAFE_ENV = {'DKB_REPLAY_THREADS': '0', 'DKB_FRAME_GEN': 'off', 'DKB_UPSCALER': 'game', 'DKB_RADV_SUBMIT_THREAD': '0',
+            'DKB_GPU_CLOCK': '0'}
+
+
+def play(dest, popen=subprocess.Popen, safe=False):
+    """Starts the game from its folder; the process (the window waits for it, so Steam sees the game run). safe:
+    with SAFE_ENV for this run."""
     exe = game_in(dest)
     if exe is None:
         raise FileNotFoundError(str(Path(dest) / GAME_EXE))
-    return popen([str(exe)], cwd=str(exe.parent), start_new_session=os.name != 'nt')
+    env = {**os.environ, **SAFE_ENV} if safe else None
+    return popen([str(exe)], cwd=str(exe.parent), start_new_session=os.name != 'nt', env=env)
+
+
+def crashed(code):
+    """Whether the game's exit code says it failed: the game quits with 0 (runtime/gfx_window.c, svc.c), stops with
+    71 or 70 on a fatal error and with a negative code (Python's signal number) when the system killed it."""
+    return code is not None and code != 0
+
+
+def _update_settings(change, path=None):
+    path = path or settings_path()
+    try:
+        data = load_settings(path)
+        change(data)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(data, indent=1), encoding='utf-8')
+        os.replace(tmp, path)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def record_exit(dest, code, safe=False, path=None):
+    """Keeps how the last run from dest ended: a failure is remembered (with its code and whether safe mode was on),
+    a clean end clears it. Never raises."""
+    key = str(Path(dest).resolve())
+
+    def change(data):
+        runs = data.setdefault('crash', {})
+        if crashed(code):
+            runs[key] = {'code': code, 'safe': bool(safe)}
+        else:
+            runs.pop(key, None)
+    return _update_settings(change, path)
+
+
+def last_crash(dest, path=None):
+    """{'code', 'safe'} of the last run from dest when it failed, else None."""
+    entry = load_settings(path).get('crash', {}).get(str(Path(dest).resolve()))
+    return entry if isinstance(entry, dict) and 'code' in entry else None
+
+
+def log_folder(dest):
+    """The folder of the game's logs (runtime/main.c log_open: logs/dkb.log next to the game, the four before it as
+    dkb.1.log to dkb.4.log), or None when there is none yet."""
+    exe = game_in(dest)
+    p = (exe.parent if exe else Path(dest)) / 'logs'
+    return p if p.is_dir() else None
 
 
 def running_appimage():

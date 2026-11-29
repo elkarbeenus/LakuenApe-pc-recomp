@@ -1402,6 +1402,13 @@ class App:
         row = ttk.Frame(self.outdated_box)
         row.pack(anchor='w')
         self.button(row, 'ui.install_update', self.update_install, style='Accent.TButton').pack(side='left')
+        self.crash_box = ttk.Frame(f)   # packed when the last run from this folder ended with an error
+        self.crash_text = ttk.Label(self.crash_box, style='Warn.TLabel', wraplength=620, justify='left')
+        self.crash_text.pack(anchor='w', pady=(0, 6))
+        row = ttk.Frame(self.crash_box)
+        row.pack(anchor='w')
+        self.button(row, 'ui.crash_safe_play', lambda: self.play_game(safe=True), style='Accent.TButton').pack(side='left')
+        self.button(row, 'ui.crash_logs', self.open_logs).pack(side='left', padx=(8, 0))
         self.launch_note = ttk.Label(f, wraplength=620, justify='left')
         self.launch_note.pack(anchor='w', pady=(8, 0))
         self.launch_dest = None
@@ -1430,7 +1437,27 @@ class App:
                 self.bind_text(self.outdated_text, 'text', 'ui.install_outdated_unknown',
                                version=launch.plain(self.layout.release))
             self.outdated_box.pack(anchor='w', fill='x', pady=(4, 4), before=self.launch_note)
+        self.refresh_crash(dest)
         self.show('launch')
+
+    def refresh_crash(self, dest):
+        """The crash box: shown while the last run from dest ended with an error (installer/launch.py record_exit),
+        with safe mode a click away. Play beside it keeps the usual settings."""
+        crash = launch.last_crash(dest)
+        if not crash:
+            self.crash_box.pack_forget()
+            return
+        self.bind_text(self.crash_text, 'text', 'ui.crash_safe_failed' if crash.get('safe') else 'ui.crash_found',
+                       code=crash['code'])
+        self.crash_box.pack(anchor='w', fill='x', pady=(4, 4), before=self.launch_note)
+
+    def open_logs(self):
+        """The game's log folder in the file manager, for a report."""
+        folder = launch.log_folder(self.launch_dest) if self.launch_dest else None
+        if folder:
+            self.open_path(str(folder))
+        else:
+            self.launch_note.configure(text=self.cat('ui.crash_no_logs'))
 
     def update_install(self):
         """Runs the setup on the remembered folder with this release: it rebuilds what changed."""
@@ -1509,18 +1536,19 @@ class App:
         else:
             self.play_game()
 
-    def play_game(self, dest=None):
+    def play_game(self, dest=None, safe=False):
         """Starts the game and waits for it with the window hidden: started from Steam (a non-Steam game pointing at
-        the AppImage, with --play for no window at all), Steam then counts the game as running until it ends."""
+        the AppImage, with --play for no window at all), Steam then counts the game as running until it ends. safe:
+        with the safe settings for this run (launch.SAFE_ENV)."""
         dest = dest or self.launch_dest or self.vars['dest'].get().strip()
         try:
-            self.game_process = launch.play(dest)
+            self.game_process = launch.play(dest, safe=safe)
         except OSError as e:
             note = self.launch_note if self.screen == 'launch' else self.power_note
             note.configure(text=self.cat('ui.play_failed', detail=str(e)))
             return
         launch.remember(dest)
-        self.play_started = (dest, time.monotonic())
+        self.play_started = (dest, time.monotonic(), safe)
         self.root.withdraw()
         self.root.after(500, self.wait_game)
 
@@ -1528,9 +1556,19 @@ class App:
         if self.game_process and self.game_process.poll() is None:
             self.root.after(500, self.wait_game)
             return
+        code = self.game_process.returncode if self.game_process else None
         if self.play_started:   # the session's time joins the folder's play time
-            dest, began = self.play_started
+            dest, began, safe = self.play_started
             launch.add_playtime(dest, time.monotonic() - began)
+            launch.record_exit(dest, code, safe)
+            if launch.crashed(code):   # back to the start screen, which offers safe mode
+                self.play_started, self.game_process = None, None
+                self.show_launcher(Path(dest))
+                for w in (self.launch_play,):
+                    w.state(['!disabled'])
+                self.root.deiconify()
+                self.fit()
+                return
         self.root.destroy()
 
     # ---- when done --------------------------------------------------------------------------------------------------

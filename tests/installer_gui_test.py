@@ -322,7 +322,7 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(sorted(set(de) - set(en)), [])
         holes = [k for k in de if sorted(re.findall(r'\{\w+\}', en[k])) != sorted(re.findall(r'\{\w+\}', de[k]))]
         self.assertEqual(holes, [])
-        used = [k for k in en if k.startswith(('dkb.', 'ui.when_done', 'ui.power_', 'ui.update_', 'ui.self_update_', 'ui.launch_', 'ui.device_',
+        used = [k for k in en if k.startswith(('dkb.', 'ui.when_done', 'ui.power_', 'ui.update_', 'ui.self_update_', 'ui.launch_', 'ui.device_', 'ui.crash_',
                                                 'step.dkb_', 'phase.dkb_', 'lang.'))]
         used += ['ui.play', 'ui.setup_again', 'ui.play_failed', 'ui.start', 'ui.dest', 'ui.result_ok']
         self.assertEqual([k for k in used if k not in de], [])

@@ -65,6 +65,39 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(seen['cmd'], [str(exe)])
         self.assertEqual(seen['cwd'], str(self.dest))
 
+    def test_safe_mode_sets_the_safe_settings_for_one_run(self):
+        self.make_game()
+        seen = {}
+        launch.play(self.dest, popen=lambda cmd, **kw: seen.update(kw))
+        self.assertIsNone(seen['env'])   # the usual run inherits the environment as it is
+        launch.play(self.dest, popen=lambda cmd, **kw: seen.update(kw), safe=True)
+        for key, value in launch.SAFE_ENV.items():
+            self.assertEqual(seen['env'][key], value)
+        self.assertEqual(seen['env'].get('PATH'), os.environ.get('PATH'))
+        self.assertEqual(launch.SAFE_ENV['DKB_REPLAY_THREADS'], '0')
+
+    def test_a_crash_is_remembered_until_a_clean_run(self):
+        self.assertFalse(launch.crashed(0))
+        self.assertFalse(launch.crashed(None))
+        for code in (71, 70, 1, -11, -6):
+            self.assertTrue(launch.crashed(code))
+        self.assertIsNone(launch.last_crash(self.dest, self.settings))
+        self.assertTrue(launch.record_exit(self.dest, -11, path=self.settings))
+        self.assertEqual(launch.last_crash(self.dest, self.settings), {'code': -11, 'safe': False})
+        launch.record_exit(self.dest, 71, safe=True, path=self.settings)
+        self.assertEqual(launch.last_crash(self.dest, self.settings), {'code': 71, 'safe': True})
+        launch.record_exit(self.dest, 0, path=self.settings)
+        self.assertIsNone(launch.last_crash(self.dest, self.settings))
+        launch.add_playtime(self.dest, 60, self.settings)   # the other entries stay
+        launch.record_exit(self.dest, 1, path=self.settings)
+        self.assertEqual(launch.playtime(self.dest, self.settings), 60)
+
+    def test_log_folder(self):
+        self.make_game()
+        self.assertIsNone(launch.log_folder(self.dest))
+        (self.dest / 'logs').mkdir()
+        self.assertEqual(launch.log_folder(self.dest), self.dest / 'logs')
+
     def test_download_checks_the_checksum(self):
         info, files = release()
         got = []
