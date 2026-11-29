@@ -68,7 +68,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld xvfb xauth
-          python -m pip install pytest
+          python -m pip install pytest cryptography
       - run: python tools/check_content.py
       - name: Tests of the fork's changes   # device profiles, German menu, launcher, when-done actions, build priority
         run: |
