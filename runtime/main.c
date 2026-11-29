@@ -1,10 +1,12 @@
-// totk.exe entry: reserves the guest address space, parses the command line and runs one mode.
+// dkb.exe entry: reserves the guest address space, parses the command line and runs one mode.
 //
-//   totk.exe [--exefs DIR] [--romfs DIR] [--profile DIR] <mode>
+//   dkb.exe [--exefs DIR] [--romfs DIR] [--profile DIR] <mode>
 //     --selftest        layout, dispatch table and host-function registry; needs no game files
 //     --probe-loader    load and relocate the modules, check them against the measured 1.2.1 values
 //     --probe-kernel, --probe-ipc, --probe-ipc-lifetime, --probe-services, --probe-fs    host probes
 //     --probe-dpi       the process DPI awareness (per-monitor v2) and the primary monitor's size; no game files
+//     --probe-commit-later   memory.c's background commits of staged pools against a heap shrink (Windows, about
+//                       5 s); no game files
 //     --probe-gfx-abi   NVN object layouts against nvn.h's reserved sizes; needs no game files
 //     --probe-nvn, --probe-nvn-tex, --probe-window, --probe-shader, --probe-vkmem, --probe-vkexec    graphics probes
 //     --probe-astc      the compute ASTC decoder against astc_decode_ldr; needs no game files
@@ -16,7 +18,7 @@
 //     --boot            run the game to the first NVN call
 //     --seconds S       run the game (implies --boot's start-up) until the world clock (game time since the loaded
 //                       save's first frame) passed S seconds, then exit 0 at that present
-//     --shot PNG        with --seconds: save that frame; env TOTK_GPU=null|vulkan selects the back end
+//     --shot PNG        with --seconds: save that frame; env DKB_GPU=null|vulkan selects the back end
 //     (no mode)         run the game
 //
 // Also here: the runtime services the generated code calls besides rt_dispatch and rt_svc (rt_brk, rt_udf,
@@ -42,9 +44,9 @@
 unsigned rt_trace;
 
 // Log file. A game run whose stderr is not a file already (started from Explorer, a shortcut or a console) also
-// writes its log to logs\totk.log next to totk.exe, so a player has one to attach to a report; run_game.py and
-// `2> file` keep their own file. Each start moves the earlier logs to totk.1.log .. totk.4.log. A file stops at 64 MiB
-// (TOTK_TRACE can write that much). Lines from before log_open wait in a static buffer: mem_init runs first so that
+// writes its log to logs\dkb.log next to dkb.exe, so a player has one to attach to a report; run_game.py and
+// `2> file` keep their own file. Each start moves the earlier logs to dkb.1.log .. dkb.4.log. A file stops at 64 MiB
+// (DKB_TRACE can write that much). Lines from before log_open wait in a static buffer: mem_init runs first so that
 // nothing else lands in the guest address space, and an earlier open would put the CRT's heap there.
 #define LOG_KEEP 5
 #define LOG_CAP (64ull << 20)
@@ -115,8 +117,8 @@ static void log_open(int game) {
     if (cut && (size_t)(cut - dir) + sizeof "/logs" <= sizeof dir) {
         strcpy(cut, "/logs");
         plat_file_mkdir_p(dir);
-        const char *base = rt_game_version ? "totk" : "dkb";   // Bananza logs to dkb.log, TotK to totk.log
-        for (int i = LOG_KEEP - 1; i > 0; i--) {   // totk.3.log -> totk.4.log, ..., totk.log -> totk.1.log
+        const char *base = "dkb";
+        for (int i = LOG_KEEP - 1; i > 0; i--) {   // dkb.3.log -> dkb.4.log, ..., dkb.log -> dkb.1.log
             if (i > 1) snprintf(from, sizeof from, "%s/%s.%d.log", dir, base, i - 1);
             else snprintf(from, sizeof from, "%s/%s.log", dir, base);
             snprintf(to, sizeof to, "%s/%s.%d.log", dir, base, i);
@@ -139,7 +141,7 @@ static void log_open(int game) {
 }
 
 static void parse_trace(void) {
-    const char *e = cfg_get("TOTK_TRACE");   // no default: nothing is traced when unset
+    const char *e = cfg_get("DKB_TRACE");   // no default: nothing is traced when unset
     if (!e) return;
     static const struct { const char *name; unsigned bit; } names[] = {
         {"svc", RT_TRACE_SVC}, {"host", RT_TRACE_HOSTCALL}, {"ipc", RT_TRACE_IPC}, {"fs", RT_TRACE_FS},
@@ -150,7 +152,7 @@ static void parse_trace(void) {
         int known = 0;
         for (unsigned i = 0; i < sizeof names / sizeof *names; i++)
             if (strlen(names[i].name) == n && !strncmp(p, names[i].name, n)) rt_trace |= names[i].bit, known = 1;
-        if (!known && n) rt_log("TOTK_TRACE: unknown item '%.*s' (svc, host, ipc, fs, gfx, perf, sched, audio, present, codec, all)", (int)n, p);
+        if (!known && n) rt_log("DKB_TRACE: unknown item '%.*s' (svc, host, ipc, fs, gfx, perf, sched, audio, present, codec, all)", (int)n, p);
         p += n + (p[n] == ',');
     }
 }
@@ -227,9 +229,18 @@ static uint64_t lifted_function(uintptr_t rip) {
 }
 
 static void crash_handler(const PlatCrash *x) {
-    static volatile int32_t busy;
-    if (plat_xchg32(&busy, 1)) {   // a fault while the report is made: no report, but still a dump
+    // The thread that writes the report, by id. A second fault on that thread, inside the report, gets no report but
+    // still a dump. A fault on another thread waits for the report to end in plat_exit: exiting at once cut the first
+    // thread's register dump short (#443), since several guest threads often fault on the same bad data together.
+    static volatile int32_t owner;
+    int32_t me = (int32_t)plat_thread_id();
+    int32_t prev = plat_cas32(&owner, me, 0);
+    if (prev == me) {
         plat_crash_dump();
+        plat_exit(71);
+    }
+    if (prev) {
+        for (int i = 0; i < 300; i++) plat_sleep_ms(100);   // 30 s: the report or its dump hung
         plat_exit(71);
     }
     // A stack overflow leaves too little stack for the report (rt_vlogf alone takes 2 KB): dump first there, from the
@@ -239,7 +250,7 @@ static void crash_handler(const PlatCrash *x) {
     uintptr_t rip = x->rip;
     // x->module names the DLL of a fault outside this executable (the last-chance filter: a driver, a Vulkan layer);
     // its offset is then into that module, and the lifted-function lookup below finds nothing.
-    rt_logf("FATAL: %s (%#x) at host %p (%s+%#llx)", x->what, x->code, (void *)rip, x->module ? x->module : "totk",
+    rt_logf("FATAL: %s (%#x) at host %p (%s+%#llx)", x->what, x->code, (void *)rip, x->module ? x->module : "dkb",
             (unsigned long long)x->offset);
     if (x->access >= 0)
         rt_logf(", %s address %#llx", x->access == 1 ? "writing" : x->access == 8 ? "executing" : "reading",
@@ -255,7 +266,7 @@ static void crash_handler(const PlatCrash *x) {
     if (f) rt_logf("  in lifted function f_%llx = %s\n", (unsigned long long)f, ldr_describe(f, d, sizeof d));
     for (int i = 0; i < x->nframes; i++) {   // abort and invalid parameter: where the host code called it
         uint64_t g = lifted_function(x->frames[i]);
-        rt_logf("  host frame %2d: totk+%#llx", i, (unsigned long long)(x->frames[i] - (rip - x->offset)));
+        rt_logf("  host frame %2d: dkb+%#llx", i, (unsigned long long)(x->frames[i] - (rip - x->offset)));
         if (g) rt_logf(" in lifted function f_%llx", (unsigned long long)g);
         rt_log_raw("\n", 1);
     }
@@ -443,6 +454,77 @@ static void check_memory(void) {
     printf("memory: heap, physical memory, stack move, QueryMemory, GetInfo: %s\n", failures > before ? "FAIL" : "ok");
 }
 
+#ifdef _WIN32
+// memory.c mem_commit_later against a heap shrink (DKB_HEAP_LAZY, Windows only). The background thread commits a
+// staged pool's untouched pages about 2 s after the request, so the heap may shrink in between, or while it commits the
+// range slice by slice. Neither may leave a committed page beyond the new heap end, nor mark one in the commit map: a
+// later grow and mem_touch of the range must find every page reserved and commit it. Only plat_mem_state looks at the
+// pages: a read of a reserved heap page would commit it through the fault handler. About 5 s, so a probe of its own
+// (--probe-commit-later) rather than part of --selftest, which the setup runs at every install.
+static int cl_range_wait(uint64_t *got) {   // until the thread has taken one more range, at most 10 s
+    uint64_t s[4];
+    for (int i = 0; i < 200; i++) {
+        mem_commit_later_stats(s);
+        if (s[0]) { *got = s[1]; return 1; }
+        plat_sleep_ms(50);
+    }
+    return 0;
+}
+
+static int all_state(uint64_t a, uint64_t e, int committed) {   // every page of [a, e) committed, or every one reserved
+    for (uint64_t x = a, y; x < e; x = y) {
+        int st = plat_mem_state(x, e, &y);
+        if (committed ? st < 0 : st != PLAT_MEM_RESERVED) return 0;
+    }
+    return 1;
+}
+
+static int probe_commit_later(void) {
+    if (!cfg_bool("DKB_HEAP_LAZY")) {
+        printf("commit-later: skipped (DKB_HEAP_LAZY=0)\n");
+        return 0;
+    }
+    int before = failures;
+    uint64_t heap = 0, s[4], got = 0;
+    const uint64_t M = 1ull << 20;
+    mem_commit_later_stats(s);   // clears the counts of anything before
+    // The shrink comes before the range is due: the thread finds nothing of it left in the heap.
+    CHECK(mem_set_heap_size(8 * M, &heap) == 0 && all_state(heap + 4 * M, heap + 8 * M, 0), "SetHeapSize 8 MiB (lazy)");
+    mem_commit_later(heap + 4 * M, 4 * M);
+    CHECK(mem_set_heap_size(4 * M, &heap) == 0, "SetHeapSize 4 MiB under a queued background commit");
+    CHECK(cl_range_wait(&got), "the background commit thread took no range in 10 s");
+    CHECK(all_state(heap + 4 * M, heap + 8 * M, 0), "a background commit queued before a shrink committed pages beyond the heap");
+    CHECK(mem_set_heap_size(8 * M, &heap) == 0, "SetHeapSize 8 MiB again");
+    mem_touch(heap + 4 * M, 4 * M);
+    CHECK(all_state(heap + 4 * M, heap + 8 * M, 1), "mem_touch skipped pages after a shrink under a queued background commit");
+    // The shrink comes while the thread commits the range, 2 MiB at a time: the slices before it are decommitted by it,
+    // those after it stop at the new end.
+    CHECK(mem_set_heap_size(64 * M, &heap) == 0 && all_state(heap + 8 * M, heap + 64 * M, 0), "SetHeapSize 64 MiB (lazy)");
+    mem_commit_later(heap + 8 * M, 56 * M);
+    int seen = 0, mid = 0;
+    // Spins on the first slice's state (a VirtualQuery each) for at most 10 s: a sleep could outlast the whole range.
+    for (uint64_t t_end = plat_now_ms() + 10000; !seen && plat_now_ms() < t_end;) {
+        uint64_t y;
+        seen = plat_mem_state(heap + 8 * M, heap + 8 * M + 0x10000, &y) >= 0;   // the thread is inside the range
+    }
+    if (seen) {
+        uint64_t y;
+        mid = plat_mem_state(heap + 64 * M - 0x10000, heap + 64 * M, &y) == PLAT_MEM_RESERVED;   // last slice not yet
+    }
+    CHECK(seen && mem_set_heap_size(32 * M, &heap) == 0, "SetHeapSize 32 MiB while a background commit runs");
+    CHECK(cl_range_wait(&got), "the background commit thread did not finish its range in 10 s");
+    CHECK(all_state(heap + 32 * M, heap + 64 * M, 0), "a background commit cut by a shrink committed pages beyond the heap");
+    CHECK(mem_set_heap_size(64 * M, &heap) == 0, "SetHeapSize 64 MiB again");
+    mem_touch(heap + 8 * M, 56 * M);
+    CHECK(all_state(heap + 8 * M, heap + 64 * M, 1), "mem_touch skipped pages after a shrink inside a background commit");
+    CHECK(mem_set_heap_size(0, &heap) == 0, "SetHeapSize 0");
+    printf("commit-later: background commits against a heap shrink (queued, and %s): %s\n",
+           mid ? "inside the range" : "after the range: the thread was faster than the check, try again",
+           failures > before ? "FAIL" : "ok");
+    return failures > before;
+}
+#endif
+
 static int selftest(void) {
     static RtModule mods[MAX_MODULES];
     int n = rt_linked_modules(mods, MAX_MODULES);
@@ -488,16 +570,16 @@ static int selftest(void) {
 }
 
 static int usage(const char *argv0) {
-    fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--selftest | --probe-loader | "
-                    "--probe-cfg | --probe-dpi | --probe-kernel | --probe-ipc | --probe-ipc-lifetime | --probe-services | --probe-fs | --probe-gfx-abi | "
+    fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--set KEY=VALUE ...] [--version] [--help] [--selftest | --probe-loader | "
+                    "--probe-cfg | --probe-dpi | --probe-commit-later (Windows) | --probe-kernel | --probe-ipc | --probe-ipc-lifetime | --probe-services | --probe-fs | --probe-gfx-abi | "
                     "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-shader | --probe-shader-geometry | --probe-vkmem | "
-                    "--probe-vkexec | --probe-vkgeometry | --probe-vkgeometry-passthrough | --probe-vkgeometry-passthrough-ordering | --probe-vkclear | --probe-vkcopy-astc | --probe-vkpool | --probe-vkreset | --probe-astc | --probe-movie | --probe-splash | --probe-aoc | --prepare-shaders | --translate-shaders | --warm-shaders | --boot |--seconds S [--shot PNG]]\n", argv0);
+                    "--probe-vkexec | --probe-vkgeometry | --probe-vkgeometry-passthrough | --probe-vkgeometry-passthrough-ordering | --probe-vkclear | --probe-vkcopy-astc | --probe-vkpool | --probe-vkreset | --probe-astc | --probe-movie | --probe-splash | --probe-aoc | --prepare-shaders | --translate-shaders | --warm-shaders | --warm-shaders-if-needed | --boot |--seconds S [--shot PNG]]\n", argv0);
     return 2;
 }
 
-// Paths for a copied folder (tools/package_build.py). Per path: TOTK_EXEFS, TOTK_ROMFS, TOTK_PROFILE_DIR, else the
-// folder next to totk.exe (exefs with main.npdm, romfs with romfs.bin, any profile folder) if it is there, else the
-// path baked in at build time. A relative value is relative to totk.exe's folder.
+// Paths for a copied folder (tools/package_build.py). Per path: DKB_EXEFS, DKB_ROMFS, DKB_PROFILE_DIR, else the
+// folder next to dkb.exe (exefs with main.npdm, romfs with romfs.bin, any profile folder) if it is there, else the
+// path baked in at build time. A relative value is relative to dkb.exe's folder.
 static char pp_exefs[PLAT_PATH_MAX * 2], pp_romfs[PLAT_PATH_MAX * 2], pp_profile[PLAT_PATH_MAX * 2];
 
 static const char *portable_path(const char *dir, const char *var, const char *sub, const char *must, char *out, size_t cap,
@@ -522,9 +604,9 @@ static void portable_paths(RtConfig *c) {
     char *cut = n && n < sizeof exe ? plat_last_sep(exe) : NULL;
     if (!cut) return;
     *cut = 0;
-    c->exefs = portable_path(exe, "TOTK_EXEFS", "exefs", "main.npdm", pp_exefs, sizeof pp_exefs, c->exefs);
-    c->romfs = portable_path(exe, "TOTK_ROMFS", "romfs", "romfs.bin", pp_romfs, sizeof pp_romfs, c->romfs);
-    c->profile = portable_path(exe, "TOTK_PROFILE_DIR", "profile", NULL, pp_profile, sizeof pp_profile, c->profile);
+    c->exefs = portable_path(exe, "DKB_EXEFS", "exefs", "main.npdm", pp_exefs, sizeof pp_exefs, c->exefs);
+    c->romfs = portable_path(exe, "DKB_ROMFS", "romfs", "romfs.bin", pp_romfs, sizeof pp_romfs, c->romfs);
+    c->profile = portable_path(exe, "DKB_PROFILE_DIR", "profile", NULL, pp_profile, sizeof pp_profile, c->profile);
 }
 
 // The lifted code is built for the x86-64 level tools/build_game.py chose; on a CPU below it the first AVX2 or FMA
@@ -548,7 +630,13 @@ static void require_cpu(void) {
 
 int main(int argc, char **argv) {
     require_cpu();
-    mem_init();   // first: claim the guest address space before anything else can land there; reads totk.ini
+    // --set KEY=VALUE first: mem_init and the lines below already read settings.
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--set") && !cfg_set_arg(argv[++i])) {
+            fprintf(stderr, "--set %s: not KEY=VALUE with a known setting (dkb.ini.example lists them)\n", argv[i]);
+            return 2;
+        }
+    mem_init();   // first: claim the guest address space before anything else can land there; reads dkb.ini
     // Right after the settings can be read and before anything loads or calls the Vulkan loader (SDL's video init,
     // vk_init): the loader reads VK_DRIVER_FILES when it first lists the drivers.
     vk_driver_env_apply();
@@ -561,13 +649,13 @@ int main(int argc, char **argv) {
     parse_trace();
     prof_start();
     // Timed guest waits (kernel.c block_inner) sleep in whole milliseconds; at the default 15.6 ms tick a 1 ms wait
-    // costs a full tick. TOTK_TIMER_1MS=0 keeps the default for comparison.
-    if (cfg_bool("TOTK_TIMER_1MS")) plat_timer_1ms();
+    // costs a full tick. DKB_TIMER_1MS=0 keeps the default for comparison.
+    if (cfg_bool("DKB_TIMER_1MS")) plat_timer_1ms();
     cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs, .profile = rt_default_profile,
-                     .gpu = cfg_get("TOTK_GPU")};
+                     .gpu = cfg_get("DKB_GPU")};
     portable_paths(&cfg);   // command-line paths below still win
     if (cfg.gpu && strcmp(cfg.gpu, "null") && strcmp(cfg.gpu, "vulkan")) {
-        rt_logf("TOTK_GPU must be null or vulkan, not '%s'\n", cfg.gpu);
+        rt_logf("DKB_GPU must be null or vulkan, not '%s'\n", cfg.gpu);
         return 2;
     }
     const char *mode = NULL;
@@ -586,15 +674,27 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--version")) {
             // The port version (VERSION, plus the commit of a checkout) and the game it was built for, so a report says
             // which build it came from.
-            printf("%s %s (%s %s)\n", rt_game_version ? "totk" : "dkb", rt_port_version,
+            printf("%s %s (%s %s)\n", "dkb", rt_port_version,
                    rt_game_version ? "Tears of the Kingdom" : "Donkey Kong Bananza", rt_game_display);
             return 0;
+        } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            printf("%s [--exefs DIR] [--romfs DIR] [--profile DIR] [--set KEY=VALUE ...] [--seconds S [--shot PNG]]\n"
+                   "  --set KEY=VALUE  a dkb.ini setting for this run only (dkb.ini.example lists the keys); the file "
+                   "is not changed\n"
+                   "  --version        the port version and the game it was built for\n"
+                   "  --seconds S      play for S seconds and exit; --shot PNG saves the last frame\n"
+                   "Settings: dkb.ini next to the exe, or the environment (DKB_ and the key in capitals).\n",
+                   argv[0]);
+            return 0;
+        } else if (!strcmp(argv[i], "--set")) {
+            if (++i == argc) return usage(argv[0]);   // applied at the start of main
         } else if (!strcmp(argv[i], "--shot")) {
             if (++i == argc) return usage(argv[0]);
             cfg.shot = argv[i];
         } else if (!mode && !strncmp(argv[i], "--", 2)) {
             mode = argv[i];
         } else {
+            fprintf(stderr, "%s: unexpected argument '%s'\n", argv[0], argv[i]);
             return usage(argv[0]);
         }
     }
@@ -603,7 +703,7 @@ int main(int argc, char **argv) {
     log_open(!mode);
     if (!mode) {
         // console = 0: a frontend that starts the game gets no console window in front of the game's (#238).
-        if (!cfg_bool("TOTK_CONSOLE")) {
+        if (!cfg_bool("DKB_CONSOLE")) {
             const char *why = plat_console_hide();
             if (why) rt_log("console: left as is: %s", why);   // tells #364-style reports which case they hit
         }
@@ -615,7 +715,10 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "--probe-loader")) return probe_loader();
     if (!strcmp(mode, "--probe-cfg")) return probe_cfg();
 #ifdef _WIN32
-    if (!strcmp(mode, "--probe-dpi")) return probe_dpi();   // the Win32 DPI awareness of totk.manifest
+    if (!strcmp(mode, "--probe-dpi")) return probe_dpi();   // the Win32 DPI awareness of dkb.manifest
+#endif
+#ifdef _WIN32
+    if (!strcmp(mode, "--probe-commit-later")) return probe_commit_later();
 #endif
     if (!strcmp(mode, "--probe-kernel")) return probe_kernel();
     if (!strcmp(mode, "--probe-ipc")) return probe_ipc();
@@ -645,6 +748,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "--prepare-shaders")) return gfx_shader_tool(GFX_TOOL_PREPARE_SHADERS);
     if (!strcmp(mode, "--translate-shaders")) return gfx_shader_tool(GFX_TOOL_TRANSLATE_SHADERS);
     if (!strcmp(mode, "--warm-shaders")) return gfx_shader_tool(GFX_TOOL_WARM_SHADERS);
+    if (!strcmp(mode, "--warm-shaders-if-needed")) return gfx_shader_tool(GFX_TOOL_WARM_SHADERS_IF_NEEDED);
     if (!strcmp(mode, "--boot")) { cfg.boot = 1; rt_boot(); return 0; }
+    fprintf(stderr, "%s: unknown option '%s'\n", argv[0], mode);   // a mistyped or unsupported flag is named (#402)
     return usage(argv[0]);
 }

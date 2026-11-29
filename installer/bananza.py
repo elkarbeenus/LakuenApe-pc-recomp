@@ -23,6 +23,7 @@ from pathlib import Path
 from . import layout as layouts
 from . import state as statefile
 from . import ini
+from . import dlss
 from . import fsr4
 from .events import LauncherReporter, Reporter
 from .runner import Context, InstallError, Step, run_steps
@@ -30,18 +31,33 @@ from .runner import Context, InstallError, Step, run_steps
 STATE = 'dkb-install.json'
 OWNER = '.dkb-setup-owner.json'
 DEST_OWNER = '.dkb-install-owner.json'
+SAVES_OWNER = '.dkb-saves-owner.json'
+KEPT_SAVES = ('profile', 'dkb.ini', 'mods')
+NESTED = '.dkb-setup'   # the work folder's parent: beside the install folder, or inside it for the AppImage
 GAME = 'dkb100'
 TARGETS = (GAME, 'dkb458752')   # 1.0.0 and 3.2.0 (title version 458752); tools/data/expected-<target>.json
 NUP_SELECT = ('latest', 'base')
+POSIX = os.name != 'nt'
 EXE = '.exe' if os.name == 'nt' else ''
 CHUNK = 8 << 20
 WIDE_SIZES = ('2560x1080', '3440x1440', '3840x1600', '5120x2160', '3840x1080', '5120x1440')
+# 16:10 screens: the UI keeps a centred 16:9 area and the overlay fills the bands above and below it; no edge HUD.
+TALL_SIZES = ('1280x800', '1680x1050', '1920x1200', '2560x1600')
 # The PlayStation prompt overlays and the face buttons each is made for (runtime/romfs.c ps_prompts_init): the two pad
 # layouts, and each with A and B on the other layout's buttons (bind_ lines that swap X and Y over the Xbox table, or A
 # and B over the Nintendo one; positions of A, B, X, Y in tools/dkb_ps_prompts.py).
 PS_FOLDERS = {'romfs-patches-ps': 'xbox', 'romfs-patches-ps-nintendo': 'nintendo', 'romfs-patches-ps-senw': 'senw',
               'romfs-patches-ps-eswn': 'eswn'}
-WIDE_FOLDERS = tuple(f'romfs-patches-{size}{suffix}' for size in WIDE_SIZES for suffix in ('', '-hud-edges'))
+# The Switch-letter overlays for a pad whose face buttons are not where the game's letters say (runtime/romfs.c
+# keys_prompts_init): the A, B, X, Y glyphs with their letters permuted, each folder named by what it shows
+# (tools/dkb_ps_prompts.py --keys). ABYX swaps X and Y, BAXY A and B, BAYX both (pad_layout = xbox_prompts).
+KEY_FOLDERS = {'romfs-patches-keys-ABYX': 'ABYX', 'romfs-patches-keys-BAXY': 'BAXY', 'romfs-patches-keys-BAYX': 'BAYX'}
+PROMPT_ARGS = {**{name: ('--layout', layout) for name, layout in PS_FOLDERS.items()},
+               **{name: ('--keys', keys) for name, keys in KEY_FOLDERS.items()}}
+XBOX_PROMPT_ARGS = {f'romfs-patches-xbox-keys-{keys}': ('--xbox-keys', keys)
+                    for keys in ('ABXY', *KEY_FOLDERS.values())}
+WIDE_FOLDERS = (tuple(f'romfs-patches-{size}{suffix}' for size in WIDE_SIZES for suffix in ('', '-hud-edges')) +
+                tuple(f'romfs-patches-{size}' for size in TALL_SIZES))
 COMMIT_WARN_GIB = 24   # the game commits about 14 GB; README asks for 16 GB of RAM plus a large page file
 
 
@@ -89,9 +105,11 @@ def plain_tree(root):
 
 def plain_destination(dest, dlls=()):
     # profile/ and caches belong to the player and are never traversed or written by setup.
-    files = (STATE, STATE + '.tmp', DEST_OWNER, '.dkb-setup.lock', 'dkb.ini', 'dkb.ini.tmp', 'totk.ini',
-             'totk.ini.tmp', 'romfs-index.bin', 'seed-nvn2.bin', 'dkb' + EXE, 'totk_xlate' + EXE, 'totk_xlate.id', *(p.name for p in dlls))
-    for name in ('exefs', 'romfs', *WIDE_FOLDERS, *files, *(name + '.setup-part' for name in files)):
+    files = (STATE, STATE + '.tmp', DEST_OWNER, DEST_OWNER + '.tmp', SAVES_OWNER, '.dkb-setup.lock', 'dkb.ini',
+             'dkb.ini.tmp', 'totk.ini',
+             'totk.ini.tmp', 'romfs-index.bin', 'seed-nvn2.bin', 'dkb' + EXE, 'dkb_xlate' + EXE, 'dkb_xlate.id', *(p.name for p in dlls))
+    for name in ('exefs', 'romfs', *WIDE_FOLDERS, *PROMPT_ARGS, *XBOX_PROMPT_ARGS,
+                 *files, *(name + '.setup-part' for name in files)):
         plain_tree(dest / name)
 
 
@@ -190,7 +208,10 @@ def tool_layout(layout, options):
         ninja = layout.ninja if layout.ninja.is_file() else Path(shutil.which('ninja') or ninja)
     dll_dir = options.dll_dir
     if dll_dir is None:
-        dll_dir = deps / 'bin' if deps and (deps / 'bin' / 'SDL3.dll').is_file() else package / 'bin'
+        # A tool package without the runtime DLLs (#433: a folder picked in the setup's tool package field) falls back
+        # to the setup's own bin, which every release carries.
+        tries = ([deps / 'bin'] if deps else []) + [package / 'bin', layout.root / 'bin']
+        dll_dir = next((d for d in tries if (d / 'SDL3.dll').is_file()), package / 'bin')
     dlls = tuple(sorted(dll_dir.glob('*.dll'))) if os.name == 'nt' else layout.dlls
     return replace(layout, llvm=llvm, deps=deps.resolve() if deps else None, ninja=ninja.resolve(), dlls=dlls)
 
@@ -211,7 +232,7 @@ def tree_key(base):
 
 
 def prebuilt_runtime(layout):
-    """The release's runtime/libtotkrt.a, built with the folder's toolchain and sysroot, or None: a checkout compiles
+    """The release's runtime/libdkbrt.a, built with the folder's toolchain and sysroot, or None: a checkout compiles
     runtime/ from source, and so does a source package that carries no library."""
     return layout.runtime_lib if not layout.dev and layout.runtime_lib.is_file() else None
 
@@ -277,6 +298,14 @@ def unsafe_temp_chars(path):
     return ''.join(sorted({ch for ch in str(path) if ch in "()&;|<>$`'\"!*?[]{}#~"}))
 
 
+def matches_owner(path, expected):
+    ensure_plain(path)
+    try:
+        return json.loads(path.read_text(encoding='utf-8')) == expected
+    except (OSError, ValueError):
+        return False
+
+
 def preflight(layout, options, dest, temp, rep):
     if options.base or options.update or options.keys:
         raise InstallError('dkb.update_unsupported')
@@ -289,27 +318,44 @@ def preflight(layout, options, dest, temp, rep):
     if old is not None and (old.get('game') not in TARGETS or old.get('destination') != str(dest)):
         raise InstallError('dkb.dest_unrelated', path=str(dest))
     nup_arg = getattr(options, 'nup', None)
+    nup_package = getattr(options, 'nup_package', None)
     # A package choice only means something for a .nup, so it counts as asking for one next to folders too.
-    if (nup_arg or getattr(options, 'nup_package', None)) and (options.exefs or options.romfs):
+    if (nup_arg or nup_package) and (options.exefs or options.romfs):
         raise InstallError('dkb.nup_and_folders')
     recorded = old['sources'] if old else {}
-    if not nup_arg and not options.exefs and not options.romfs and recorded.get('nup'):
+    use_recorded_source = not (nup_arg or options.exefs or options.romfs)
+    if use_recorded_source and recorded.get('nup'):
         nup_arg = Path(recorded['nup'])
-    select = getattr(options, 'nup_package', None) or (recorded.get('nup_package') if nup_arg else None) or 'latest'
+    select = nup_package or (recorded.get('nup_package') if nup_arg else None) or 'latest'
     if select not in NUP_SELECT:
         raise InstallError('dkb.nup_invalid', path=str(nup_arg), detail=f'unknown package choice {select}')
     if nup_arg:
         for p in (nup_arg, dest, temp):
             ensure_plain(p.absolute())
-        nup = nup_arg.resolve()
-        if not nup.is_file():
-            raise InstallError('dkb.need_nup')
-        rep.progress('check', 'dkb_base')
-        game, hashes, files = nup_source(layout, nup, select)
-        inputs, sources = (nup,), {'nup': str(nup), 'nup_package': select}
+        nup_arg = nup_arg.resolve()
+        source_missing = not nup_arg.is_file()
     else:
         exefs_arg = options.exefs or (Path(recorded['exefs']) if recorded.get('exefs') else None)
         romfs_arg = options.romfs or (Path(recorded['romfs']) if recorded.get('romfs') else None)
+        source_missing = use_recorded_source and not (
+            exefs_arg and romfs_arg and exefs_arg.is_dir() and romfs_arg.is_dir())
+    # An update without explicit sources can use the installed ExeFS and packed RomFS if the recorded dump is gone.
+    # The Data checkpoint identifies the verified copy. A loose in-place RomFS still needs its original folder.
+    dest_source = bool(
+        old and use_recorded_source and not nup_package and source_missing and not recorded.get('romfs_in_place') and
+        'sha256' in old.get('steps', {}).get('dkb_data', {}) and
+        (dest / 'exefs').is_dir() and (dest / 'romfs' / 'romfs.bin').is_file() and
+        (dest / 'romfs' / 'index.json').is_file())
+    if dest_source:
+        nup_arg = None
+        exefs_arg, romfs_arg = dest / 'exefs', dest / 'romfs'
+    if nup_arg:
+        if source_missing:
+            raise InstallError('dkb.need_nup')
+        rep.progress('check', 'dkb_base')
+        game, hashes, files = nup_source(layout, nup_arg, select)
+        inputs, sources = (nup_arg,), {'nup': str(nup_arg), 'nup_package': select}
+    else:
         if not exefs_arg or not romfs_arg:
             raise InstallError('dkb.need_folders')
         for p in (exefs_arg, romfs_arg, dest, temp):
@@ -318,7 +364,9 @@ def preflight(layout, options, dest, temp, rep):
         if not exefs.is_dir() or not romfs.is_dir():
             raise InstallError('dkb.need_folders')
         game = select_target(layout, exefs)
-        inputs, sources = (exefs, romfs), {'exefs': str(exefs), 'romfs': str(romfs)}
+        # The recorded sources stay as they were, so the Data step's key and a later run still work.
+        inputs = () if dest_source else (exefs, romfs)   # the install folder is the source: no overlap to reject
+        sources = dict(recorded) if dest_source else {'exefs': str(exefs), 'romfs': str(romfs)}
         # In place: the game reads the RomFS folder itself (romfs_dir, runtime/romfs.c loose mode) and no 9 GB image is
         # packed into the install. A resume without folders keeps the choice the last run recorded.
         if getattr(options, 'romfs_in_place', False) or (not options.romfs and recorded.get('romfs_in_place')):
@@ -330,17 +378,22 @@ def preflight(layout, options, dest, temp, rep):
         raise InstallError('dkb.dest_unrelated', path=str(dest))
     if dest.exists() and not dest.is_dir():
         raise InstallError('dkb.dest_unrelated', path=str(dest))
+    nested = nested_work(dest, options.temp, layout.temp)
     for a, b in ((dest, temp), *((out, source) for out in (dest, temp) for source in inputs)):
+        if (a, b) == (dest, temp) and nested:
+            continue   # the AppImage's default work folder lives in the install folder, and nowhere else may
         if contains(a, b) or contains(b, a):
             raise InstallError('dkb.path_overlap', path=str(a), other=str(b))
-    if dest.exists() and old is None and any(dest.iterdir()):
-        try:
-            ensure_plain(dest / DEST_OWNER)
-            partial = json.loads((dest / DEST_OWNER).read_text(encoding='utf-8'))
-            ours = partial == {'game': game, 'destination': str(dest)}
-            ours &= {p.name for p in dest.iterdir()} <= {DEST_OWNER, '.dkb-setup.lock'}
-        except (OSError, ValueError):
-            ours = False
+    entries = {p.name for p in dest.iterdir()} if dest.exists() else set()
+    dest_owner = {'game': game, 'destination': str(dest)}
+    from_saved_folder = SAVES_OWNER in entries and matches_owner(dest / SAVES_OWNER, dest_owner)
+    if old is None and entries:
+        resume_files = {'.dkb-setup.lock', NESTED}
+        if from_saved_folder:
+            allowed = {SAVES_OWNER, STATE + '.tmp', *resume_files}
+            ours = all(name in allowed or name.lower() in KEPT_SAVES for name in entries)
+        else:
+            ours = entries <= {DEST_OWNER, *resume_files} and matches_owner(dest / DEST_OWNER, dest_owner)
         if not ours:
             raise InstallError('dkb.dest_unrelated', path=str(dest))
     if nuget_needs_fallback(temp) and any(c.isspace() for c in tempfile.gettempdir()):
@@ -373,7 +426,7 @@ def preflight(layout, options, dest, temp, rep):
         manifest = pack_manifest(romfs)
         files = None
         romfs_id = digest(manifest)
-        romfs_size = manifest['romfs_size']
+        romfs_size = 0 if dest_source else manifest['romfs_size']   # verified where it is: nothing is copied
     else:
         files = files if nup_arg else inventory(romfs, rep)
         romfs_id = digest(files)
@@ -386,19 +439,24 @@ def preflight(layout, options, dest, temp, rep):
                            layout.tools / 'dkb_wide_layout.py', layout.tools / 'ultrawide_layout.py',
                            layout.tools / 'dkb_ps_prompts.py', layout.tools / 'data' / f'expected-{game}.json')
                if not p.is_file()]
-    # The release compiles nvn2_lower.cpp into libtotkrt.a, so it is not needed when the library is present.
+    # The release compiles nvn2_lower.cpp into libdkbrt.a, so it is not needed when the library is present.
     if prebuilt_runtime(layout) is None and not (layout.runtime / 'nvn2_lower.cpp').is_file():
         missing.append(layout.runtime / 'nvn2_lower.cpp')
     if layout.deps:
         missing += [p for p in (layout.deps / 'include', layout.deps / 'lib') if not p.is_dir()]
     if os.name == 'nt':
         names = {p.name for p in layout.dlls}
-        if not {'SDL3.dll', 'libopus-0.dll'} <= names:
-            raise InstallError('dkb.dlls_missing')
+        lacking = {'SDL3.dll', 'libopus-0.dll'} - names
+        if lacking:
+            # Name the folder and the files, so a report (#433) shows whether the package lost them or the wrong
+            # folder was searched.
+            folder = layout.dlls[0].parent if layout.dlls else (Path(options.dll_dir) if options.dll_dir else
+                                                                 layout.root / 'bin')
+            raise InstallError('dkb.dlls_missing', path=str(folder), files=', '.join(sorted(lacking)))
     if missing:
         raise InstallError('dkb.tools_missing', paths='; '.join(map(str, missing)))
     identity = translator_identity(layout)
-    candidates = [options.translator] if options.translator else [layout.xlate, dest / ('totk_xlate' + EXE)]
+    candidates = [options.translator] if options.translator else [layout.xlate, dest / ('dkb_xlate' + EXE)]
     translator = None
     for candidate in candidates:
         if candidate.is_file() and candidate.with_suffix('.id').is_file():
@@ -411,12 +469,14 @@ def preflight(layout, options, dest, temp, rep):
     if not dotnet.is_file():
         dotnet = Path(shutil.which('dotnet') or dotnet)
     if not translator:
+        if POSIX and unsafe_temp_chars(temp.parent):
+            raise InstallError('dkb.temp_unsafe_path', path=str(temp.parent))
         proc = subprocess.run([str(dotnet), '--list-sdks'], capture_output=True, text=True) if dotnet.is_file() else None
         if proc is None or proc.returncode or not any(line.startswith('10.') for line in proc.stdout.splitlines()):
             raise InstallError('dkb.dotnet_missing')
-    return dict(old=old, game=game, sources=sources, hashes=hashes, files=files,
+    return dict(old=old, from_saved_folder=from_saved_folder, game=game, sources=sources, hashes=hashes, files=files,
                 romfs_id=romfs_id, romfs_size=romfs_size, owner=owner, translator=translator, identity=identity,
-                dotnet=dotnet, packed=packed, in_place=in_place,
+                dotnet=dotnet, packed=packed, in_place=in_place, dest_source=dest_source,
                 pipeline=digest(*(sha256(Path(__file__).with_name(n)) for n in ('bananza.py', 'runner.py', 'state.py'))))
 
 
@@ -427,6 +487,11 @@ class BananzaContext(Context):
         ensure_plain(self.dest / (STATE + '.tmp'))
         self.dest.mkdir(parents=True, exist_ok=True)
         statefile.save(self.dest, self.state, STATE)
+        if self.info['from_saved_folder']:
+            # The install record now establishes ownership. Until it is written, the marker only permits setup.
+            statefile.save(self.dest, {'game': self.info['game'], 'destination': str(self.dest)}, DEST_OWNER)
+            (self.dest / SAVES_OWNER).unlink(missing_ok=True)
+            self.info['from_saved_folder'] = False
 
 
 def owned_dir(ctx, path):
@@ -546,6 +611,10 @@ class Check(Step):
             command += ['-I', ctx.layout.deps / 'include']
         if os.name != 'nt':
             command += ['-ldl']
+            homebrew = Path('/opt/homebrew/include')
+            if (homebrew / 'vulkan').is_dir():
+                # Homebrew's prefix is not in clang's default search list: the Vulkan header lives there (tools/build_game.py:384)
+                command += ['-I', homebrew]
         if ctx.layout.sysroot:
             # The release's clang has no system headers of its own: build against the sysroot, as the game does (#293)
             command += ['--target=x86_64-linux-gnu', f'--sysroot={ctx.layout.sysroot}']
@@ -572,6 +641,9 @@ class Data(Step):
     id = 'dkb_data'
 
     def key(self, ctx):
+        if ctx.info['dest_source']:
+            # Keep the checkpoint for data already in the install folder, so moving the source does not rebuild it.
+            return ctx.state['steps']['dkb_data']['key']
         parts = [ctx.info['hashes'], ctx.info['romfs_id'], ctx.info['pipeline'],
                  sha256(ctx.layout.tools / 'dkb_pack_romfs.py')]
         if ctx.info['in_place']:
@@ -603,6 +675,8 @@ class Data(Step):
             return False
 
     def run(self, ctx):
+        if ctx.info['dest_source']:
+            return self.verify_in_place(ctx)
         stage = ctx.temp / 'data'
         owned_dir(ctx, stage)
         sources = ctx.info['sources']
@@ -664,6 +738,21 @@ class Data(Step):
                 'index_sha256': sha256(ctx.dest / 'romfs' / 'index.json')}
 
 
+    def verify_in_place(self, ctx):
+        """Check the installed ExeFS and both parts of the packed RomFS before reusing them."""
+        expected_exefs(ctx.layout, ctx.dest / 'exefs', ctx.info['game'])
+        romfs = ctx.dest / 'romfs'
+        recorded = ctx.state['steps']['dkb_data']
+        if pack_manifest(romfs)['romfs_sha256'] != recorded['sha256']:
+            raise InstallError('dkb.input_changed', path=str(romfs))
+        index = romfs / 'index.json'
+        index_sha256 = sha256(index)
+        if index_sha256 != recorded.get('index_sha256'):
+            raise InstallError('dkb.input_changed', path=str(index))
+        image = romfs / 'romfs.bin'
+        return {'sha256': recorded['sha256'], 'size': image.stat().st_size, 'mtime_ns': image.stat().st_mtime_ns,
+                'index_sha256': index_sha256}
+
     def in_place(self, ctx, stage, romfs):
         """index.json of the folder as dkb_pack_romfs.py would pack it (the offsets only size the index), with each
         file's SHA-256 from preflight, and romfs_dir in dkb.ini; the installed romfs.bin, if any, is removed."""
@@ -702,7 +791,7 @@ class Translator(Step):
         return digest(ctx.info['identity'], sha256(ctx.info['translator']) if ctx.info['translator'] else 'build')
 
     def current(self, ctx, record):
-        exe = ctx.dest / ('totk_xlate' + EXE)
+        exe = ctx.dest / ('dkb_xlate' + EXE)
         return (exe.is_file() and sha256(exe) == record.get('sha256') and exe.with_suffix('.id').is_file() and
                 exe.with_suffix('.id').read_text(encoding='ascii').strip() == ctx.info['identity'])
 
@@ -714,6 +803,7 @@ class Translator(Step):
             env = {'PATH': str(ctx.info['dotnet'].parent) + os.pathsep + os.environ.get('PATH', ''),
                    'DOTNET_ROOT': str(ctx.info['dotnet'].parent), 'DOTNET_CLI_HOME': str(ctx.temp / 'dotnet-home'),
                    'NUGET_PACKAGES': str(nuget),
+                   'NUGET_HTTP_CACHE_PATH': str(nuget / 'http-cache'),   # NuGet's download cache: in the work folder too
                    'DOTNET_PROCESSOR_COUNT': str(ctx.options.jobs),
                    # Reusable MSBuild nodes retain NuGet task DLLs after publish and block Windows cleanup.
                    # These settings affect only this build, not the owner's other .NET work.
@@ -722,7 +812,7 @@ class Translator(Step):
                    # A fresh DOTNET_CLI_HOME is a first run: without these, dotnet adds that home's tools folder to
                    # the user's PATH for good, one dead entry per install, until cmd can no longer find System32.
                    'DOTNET_ADD_GLOBAL_TOOLS_TO_PATH': 'false', 'DOTNET_SKIP_FIRST_TIME_EXPERIENCE': '1',
-                   'DOTNET_NOLOGO': '1'}
+                   'DOTNET_NOLOGO': '1', 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'}
             command = [ctx.layout.python, ctx.layout.tools / 'build_xlate.py', '--out', out]
             if os.name != 'nt':
                 command += ['--llvm', ctx.layout.llvm]
@@ -733,10 +823,10 @@ class Translator(Step):
             finally:
                 if nuget.parent != ctx.temp:
                     shutil.rmtree(nuget, ignore_errors=True)
-            source = out / ('totk_xlate' + EXE)
+            source = out / ('dkb_xlate' + EXE)
         if source.with_suffix('.id').read_text(encoding='ascii').strip() != ctx.info['identity']:
             raise InstallError('dkb.translator_mismatch')
-        target = ctx.dest / ('totk_xlate' + EXE)
+        target = ctx.dest / ('dkb_xlate' + EXE)
         copy_file(source, target)
         copy_file(source.with_suffix('.id'), target.with_suffix('.id'))
         return {'sha256': sha256(target)}
@@ -860,7 +950,7 @@ class WideLayouts(Step):
     id = 'dkb_wide'
 
     def key(self, ctx):
-        return digest(ctx.keys['dkb_data'], ctx.info['game'], WIDE_SIZES,
+        return digest(ctx.keys['dkb_data'], ctx.info['game'], WIDE_SIZES, TALL_SIZES,
                       source_key(ctx.layout, 'tools/dkb_wide_layout.py', 'tools/ultrawide_layout.py'))
 
     def current(self, ctx, record):
@@ -882,7 +972,7 @@ class WideLayouts(Step):
             run_tool(ctx, self.id, [ctx.layout.python, ctx.layout.tools / 'dkb_wide_layout.py',
                                     '--version', ctx.info['game'],
                                     '--romfs', ctx.dest / 'romfs', '--out', staged,
-                                    '--installer-workspace', ctx.temp, '--presets', *WIDE_SIZES])
+                                    '--installer-workspace', ctx.temp, '--presets', *WIDE_SIZES, *TALL_SIZES])
         except InstallError as error:
             if error.id != 'dkb.tool_failed':   # path/ownership failures still stop setup
                 raise
@@ -904,47 +994,55 @@ class WideLayouts(Step):
 
 
 class PadPrompts(Step):
-    """The PlayStation button prompts (tools/dkb_ps_prompts.py): one overlay per face-button layout, from the user's font."""
+    """Generate PlayStation, Switch-letter and Xbox button overlays from the user's font."""
     id = 'dkb_prompts'
 
     def key(self, ctx):
-        return digest(ctx.keys['dkb_data'], ctx.info['game'], PS_FOLDERS, source_key(ctx.layout, 'tools/dkb_ps_prompts.py'))
+        return digest(ctx.keys['dkb_data'], ctx.info['game'], PROMPT_ARGS, XBOX_PROMPT_ARGS,
+                      source_key(ctx.layout, 'tools/dkb_ps_prompts.py'))
 
     def current(self, ctx, record):
         try:
-            return (set(record.get('outputs', {})) == set(PS_FOLDERS) and
+            folders = PROMPT_ARGS.keys() | XBOX_PROMPT_ARGS.keys()
+            return (set(record.get('outputs', {})) == folders and
                     all((ctx.dest / name / 'manifest.tsv').is_file() and
-                        tree_key(ctx.dest / name) == record['outputs'][name] for name in PS_FOLDERS))
+                        tree_key(ctx.dest / name) == record['outputs'][name] for name in folders))
         except OSError:
             return False
 
     def verify(self, ctx, record):
         return self.current(ctx, record)
 
-    def run(self, ctx):
-        plain_outputs(ctx)
-        staged = ctx.temp / 'build' / 'ps-prompts'
-        owned_dir(ctx, staged)
+    def prepare(self, ctx, staged, variants):
         try:
-            for name, layout in PS_FOLDERS.items():
+            for name, (option, value) in variants.items():
                 run_tool(ctx, self.id, [ctx.layout.python, ctx.layout.tools / 'dkb_ps_prompts.py',
-                                        '--romfs', ctx.dest / 'romfs', '--out', staged / name, '--layout', layout,
-                                        '--installer-workspace', ctx.temp], name=f'{self.id}-{layout}')
+                                        '--romfs', ctx.dest / 'romfs', '--out', staged / name, option, value,
+                                        '--installer-workspace', ctx.temp],
+                         name=f'{self.id}-xbox-{value}' if option == '--xbox-keys' else f'{self.id}-{value}')
         except InstallError as error:
             if error.id != 'dkb.tool_failed':   # path/ownership failures still stop setup
                 raise
             ctx.reporter.warning('warn.dkb_prompts_failed', code=error.params.get('code'),
                                  log=str(error.params.get('log')))
-            # Optional: the Switch prompts stay. Nothing is published and nothing recorded, so the next setup retries.
-            return {'prepared': False}
+            return False
         plain_outputs(ctx)
-        for name in PS_FOLDERS:   # each manifest last, as WideLayouts
+        for name in variants:   # each manifest last, as WideLayouts
             folder = staged / name
             for source in sorted(folder.rglob('*')):
                 if source.is_file() and source.name != 'manifest.tsv':
                     copy_file(source, ctx.dest / name / source.relative_to(folder))
             copy_file(folder / 'manifest.tsv', ctx.dest / name / 'manifest.tsv')
-        return {'outputs': {name: tree_key(ctx.dest / name) for name in PS_FOLDERS}}
+        return True
+
+    def run(self, ctx):
+        plain_outputs(ctx)
+        staged = ctx.temp / 'build' / 'ps-prompts'
+        owned_dir(ctx, staged)
+        # Publish the original overlays before building the optional Xbox set.
+        if not self.prepare(ctx, staged, PROMPT_ARGS) or not self.prepare(ctx, staged, XBOX_PROMPT_ARGS):
+            return {'prepared': False}
+        return {'outputs': {name: tree_key(ctx.dest / name) for name in (*PROMPT_ARGS, *XBOX_PROMPT_ARGS)}}
 
 
 def fsr4_platform():
@@ -993,6 +1091,48 @@ class Fsr4(Step):
         return {'files': True, 'tag': fsr4.TAG}
 
 
+class Dlss(Step):
+    """NVIDIA's nvngx_dlss.dll and nvngx_dlssg.dll next to dkb.exe (installer/dlss.py), only when the user asked for
+    them and accepted NVIDIA's license of the pinned release: --dlss accept (the window asks first), recorded as
+    state['dlss'] = that release so a later setup keeps them. --dlss off stops fetching them; files already there stay.
+    A failed download warns and setup goes on; the next setup tries again. DLSS needs an NVIDIA RTX GPU; setup does not
+    check for one."""
+    id = 'dkb_dlss'
+
+    def key(self, ctx):
+        return digest('dlss', ctx.state.get('dlss') or 'off')
+
+    def current(self, ctx, record):
+        if not ctx.state.get('dlss') or not fsr4_platform():
+            return True
+        try:   # sizes only here; verify hashes them
+            return record.get('files') is True and all(
+                (ctx.dest / name).stat().st_size == size for _, name, size, _ in (dlss.LICENSE, *dlss.FILES))
+        except OSError:
+            return False
+
+    def verify(self, ctx, record):
+        return not ctx.state.get('dlss') or not fsr4_platform() or dlss.installed(ctx.dest)
+
+    def run(self, ctx):
+        if not ctx.state.get('dlss'):
+            return {'files': False}
+        if not fsr4_platform():
+            ctx.reporter.log('dlss: DLSS is for Windows only here; nothing fetched')
+            return {'files': False}
+        for _, name, _, _ in (dlss.LICENSE, *dlss.FILES):
+            ensure_plain(ctx.dest / name)
+            ensure_plain(ctx.dest / (name + '.part'))
+        total = dlss.total_bytes()
+        ctx.reporter.progress(self.id, 'dkb_fetch', 0, total, 'bytes', force=True)
+        try:
+            dlss.fetch(ctx.dest, lambda done: ctx.reporter.progress(self.id, 'dkb_fetch', done, total, 'bytes'))
+        except dlss.FetchError as error:
+            ctx.reporter.warning('warn.dkb_dlss_failed', file=error.args[0], detail=error.args[1])
+            return {'files': False}   # not current: the next setup tries again
+        return {'files': True, 'tag': dlss.TAG}
+
+
 class Prepare(Step):
     id = 'dkb_verify'
 
@@ -1034,7 +1174,7 @@ class Cleanup(Step):
 
 
 def all_steps():
-    return [Check(), Data(), Translator(), Lift(), Compile(), Shaders(), WideLayouts(), PadPrompts(), Fsr4(), Prepare(),
+    return [Check(), Data(), Translator(), Lift(), Compile(), Shaders(), WideLayouts(), PadPrompts(), Fsr4(), Dlss(), Prepare(),
             Cleanup()]
 
 
@@ -1050,6 +1190,152 @@ def write_owner(path, value):
     except FileExistsError:
         if json.loads(path.read_text(encoding='utf-8')) != value:
             raise InstallError('dkb.temp_unrelated', path=str(path.parent)) from None
+
+
+def nested_work(dest, temp, layout_temp):
+    """True when the work folder goes inside dest: the AppImage's mount is read-only and its folder may sit on a
+    full disk, so with no --temp the install folder (on the player's chosen drive) holds it."""
+    return bool(os.environ.get('APPIMAGE')) and not temp and not layout_temp
+
+
+def fix_temp_env(temp):
+    """Point TMP, TEMP and TMPDIR at <temp>/tmp when the inherited value is not an existing folder. Clang makes its
+    object files there and stops with "unable to make temporary file" otherwise: RecompLauncher 0.90 on Windows started
+    the setup that way and the check step failed at once. A valid value is kept, since nuget_needs_fallback moves NuGet
+    to the system temporary folder when the setup's own has spaces."""
+    names = ('TMP', 'TEMP') if os.name == 'nt' else ('TMPDIR',)
+    # An unset TMPDIR is fine on POSIX (/tmp); on Windows clang needs TMP or TEMP
+    ok = lambda n: os.path.isdir(os.environ[n]) if os.environ.get(n) else os.name != 'nt'
+    if all(ok(n) for n in names):
+        return
+    own = temp / 'tmp'
+    own.mkdir(parents=True, exist_ok=True)
+    for n in names:
+        os.environ[n] = str(own)
+    tempfile.tempdir = None   # gettempdir() caches its first answer
+
+
+def work_folder(dest, temp, layout_temp):
+    """The folder that holds this install's generated C, objects and logs, for a resolved dest."""
+    raw_base = (temp or layout_temp or (dest if nested_work(dest, temp, layout_temp) else dest.parent) / NESTED).absolute()
+    ensure_plain(raw_base)
+    tag = hashlib.sha256(str(dest).lower().encode()).hexdigest()[:12]
+    # The work folder's name goes onto compiler and MSBuild command lines that split on spaces (issue 134): keep
+    # only characters that need no quoting. The tag already tells two destinations apart; a name that was safe
+    # keeps its folder, so an interrupted setup still resumes.
+    safe = ''.join(ch if ch.isascii() and (ch.isalnum() or ch in '._-') else '_' for ch in dest.name)
+    return raw_base.resolve() / f'dkb-{safe}-{tag}'
+
+
+def folder_size(folder):
+    return sum(p.stat().st_size for p in folder.rglob('*') if p.is_file())
+
+
+def clean(dest, temp=None, layout_temp=None):
+    """Delete the work folder of the install at dest, once its owner file says it is ours; returns (folder, bytes
+    freed). dest itself is never touched."""
+    ensure_plain(dest.absolute())
+    dest = dest.resolve()
+    folder = work_folder(dest, temp, layout_temp)
+    if not folder.is_dir():
+        raise InstallError('dkb.clean_nothing', path=str(folder))
+    try:
+        ensure_plain(folder / OWNER)
+        owner = json.loads((folder / OWNER).read_text(encoding='utf-8'))
+        ours = (isinstance(owner, dict) and owner.get('destination') == str(dest) and owner.get('temporary') == str(folder)
+                and owner.get('game') in TARGETS)
+    except (OSError, ValueError):
+        ours = False
+    if not ours:
+        raise InstallError('dkb.temp_unrelated', path=str(folder))
+    plain_tree(folder)
+    # A setup running on this folder holds its lock: dkb.busy then. The lock is released before the delete, since
+    # Windows cannot delete a file this process holds open; a setup starting in between is the window that remains.
+    lock_temp(folder).close()
+    size = folder_size(folder)
+    shutil.rmtree(folder)
+    return folder, size
+
+
+def clean_main(options):
+    rep = Reporter()
+    try:
+        folder, size = clean(options.dest, options.temp, layouts.find(options.root).temp)
+    except InstallError as e:
+        rep.error(e.id, e.params)
+        return 1
+    rep.emit('cleaned', folder=str(folder), bytes=size)
+    return 0
+
+
+def uninstall(dest, temp=None, layout_temp=None, keep_saves=True):
+    """Remove the install at dest and its work folder; returns (removed paths, bytes freed). Needs our state or owner
+    record for this destination. With keep_saves, the destination and player files stay. Links in paths to be deleted
+    are refused before anything is deleted."""
+    ensure_plain(dest.absolute())
+    dest = dest.resolve()
+    ensure_plain(dest / STATE)
+    ensure_plain(dest / DEST_OWNER)
+    try:
+        old = statefile.load(dest, STATE)
+        owner = old if old is not None else json.loads((dest / DEST_OWNER).read_text(encoding='utf-8'))
+        ours = isinstance(owner, dict) and owner.get('destination') == str(dest) and owner.get('game') in TARGETS
+    except (OSError, ValueError, statefile.StateError):
+        ours = False
+    if not ours:
+        raise InstallError('dkb.uninstall_unowned', path=str(dest))
+    # dkb.busy while a setup runs. Taken before the listing, since it creates the lock file the listing must include;
+    # released before the deletes, since Windows cannot delete a file this process holds open.
+    lock_temp(dest).close()
+    entries = list(dest.iterdir())
+    kept = {p for p in entries if keep_saves and p.name.lower() in KEPT_SAVES}
+    entries = [p for p in entries if p not in kept]
+    for p in entries:
+        plain_tree(p)
+        if linked(p):
+            raise InstallError('dkb.path_link', path=str(p))
+    folder = work_folder(dest, temp, layout_temp)
+    plain_tree(folder)
+    removed, freed = [], 0
+    if folder.is_dir():
+        try:
+            folder, size = clean(dest, temp, layout_temp)
+            removed.append(str(folder))
+            freed += size
+        except InstallError as e:
+            if e.id != 'dkb.clean_nothing':
+                raise
+    if kept:
+        # Leave separate proof for a later setup. This marker alone never authorizes deletion.
+        marker, pending_marker = dest / SAVES_OWNER, dest / (SAVES_OWNER + '.tmp')
+        for p in (marker, pending_marker):
+            ensure_plain(p)
+        statefile.save(dest, {'game': owner['game'], 'destination': str(dest)}, SAVES_OWNER)
+        entries = [p for p in entries if p not in (marker, pending_marker)]
+    # Keep the install's authority until the rest is removed so an interrupted uninstall can resume.
+    for p in sorted(entries, key=lambda p: p.name in (STATE, DEST_OWNER)):
+        if p.is_dir():
+            freed += folder_size(p)
+            shutil.rmtree(p)
+        else:
+            freed += p.stat().st_size
+            p.unlink()
+        removed.append(str(p))
+    if not keep_saves:
+        dest.rmdir()
+    return removed, freed
+
+
+def uninstall_main(options):
+    rep = Reporter()
+    try:
+        removed, freed = uninstall(options.dest, options.temp, layouts.find(options.root).temp,
+                                   keep_saves=not options.delete_saves)
+    except InstallError as e:
+        rep.error(e.id, e.params)
+        return 1
+    rep.emit('uninstalled', removed=removed, bytes=freed, saves_kept=not options.delete_saves)
+    return 0
 
 
 IOPRIO_SET = {'x86_64': 251, 'aarch64': 30}   # the syscall's number per architecture
@@ -1112,24 +1398,16 @@ def main(options):
                         value and Path(value).exists()):
                     setattr(options, name, Path(value))
         layout = tool_layout(found, options)
-        raw_base = (options.temp or layout.temp or dest.parent / '.dkb-setup').absolute()
-        ensure_plain(raw_base)
-        base = raw_base.resolve()
-        if os.name != 'nt' and unsafe_temp_chars(base):
-            raise InstallError('dkb.temp_unsafe_path', path=str(base))
-        tag = hashlib.sha256(str(dest).lower().encode()).hexdigest()[:12]
-        # The work folder's name goes onto compiler and MSBuild command lines that split on spaces (issue 134): keep
-        # only characters that need no quoting. The tag already tells two destinations apart; a name that was safe
-        # keeps its folder, so an interrupted setup still resumes.
-        safe = ''.join(ch if ch.isascii() and (ch.isalnum() or ch in '._-') else '_' for ch in dest.name)
-        temp = base / f'dkb-{safe}-{tag}'
+        temp = work_folder(dest, options.temp, layout.temp)
         info = preflight(layout, options, dest, temp, rep)
         # All read-only validation succeeded. Logs and owned output may now be created.
         temp.mkdir(parents=True, exist_ok=True)
+        fix_temp_env(temp)
         write_owner(temp / OWNER, info['owner'])
         locks.append(lock_temp(temp))
         dest.mkdir(parents=True, exist_ok=True)
-        write_owner(dest / DEST_OWNER, {'game': info['game'], 'destination': str(dest)})
+        if info['old'] is not None or not info['from_saved_folder']:
+            write_owner(dest / DEST_OWNER, {'game': info['game'], 'destination': str(dest)})
         locks.append(lock_temp(dest))
         plain_tree(temp)
         plain_destination(dest, layout.dlls)
@@ -1154,6 +1432,14 @@ def main(options):
         elif ctx.state.get('fsr4') not in (None, fsr4.TAG):
             ctx.state.pop('fsr4', None)   # accepted for another release: its license is to be accepted again
             rep.warning('warn.dkb_fsr4_new_release', release=fsr4.TAG)
+        choice = getattr(options, 'dlss', None)   # accept: the user accepted NVIDIA's license of dlss.TAG
+        if choice == 'accept':
+            ctx.state['dlss'] = dlss.TAG
+        elif choice == 'off':
+            ctx.state.pop('dlss', None)
+        elif ctx.state.get('dlss') not in (None, dlss.TAG):
+            ctx.state.pop('dlss', None)   # accepted for another release: its license is to be accepted again
+            rep.warning('warn.dkb_dlss_new_release', release=dlss.TAG)
         steps = all_steps()
         rep.emit('start', release=layout.release, mode=ctx.mode, dev=layout.dev, dest=str(dest), log=str(log),
                  game=info['game'], game_exe='dkb' + EXE, steps=[s.id for s in steps])

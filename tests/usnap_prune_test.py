@@ -3,15 +3,15 @@ sorted and merged (a write whose fence completed leaves, merged or not), and wr_
 submissions (ranges of 4 bytes to 4 KiB, half of them not 16-byte aligned, a completed fence that moves forward),
 every range a write still in flight overlaps must be found by wr_hits, and the kept list must stay sorted and disjoint.
 A first case puts two unaligned ranges in one 16-byte bucket of the radix sort, the higher one added first.
-Every case runs with U.fast 0 and 1 (TOTK_USNAP_FAST): the fast path sorts in as few 11-bit radix passes as the span
+Every case runs with U.fast 0 and 1 (DKB_USNAP_FAST): the fast path sorts in as few 11-bit radix passes as the span
 needs, so sort_new_writes must give the same array either way, checked at spans of 2047, 2048, 2^22 - 1 and 2^22
 buckets, where the pass count changes; sort_col, which has no insertion pass to repair a short sort, must sort its
 ranges at the same spans. add_range must keep exactly the distinct ranges it is given. The coalescing in drop() (a write equal to the newest unsorted entry raises its
 fence instead of adding one) must leave wr_prune with the same list as the separate entries do.
-TOTK_USNAP_DROP_LOCAL (drop_local_cases): writes noted by six threads into lists of their own (wr_local) and moved into
+DKB_USNAP_DROP_LOCAL (drop_local_cases): writes noted by six threads into lists of their own (wr_local) and moved into
 U.wr at the next submission's start (wr_take, the lists in a shuffled order) must leave wr_prune with the same list,
 and the summary with the same counts, as the same writes made in their global order into U.wr.
-vk_usnap_drop_many (drop_many_cases, TOTK_RESET_BATCH): an indirect reset's ranges added to U.wr under one take of
+vk_usnap_drop_many (drop_many_cases, DKB_RESET_BATCH): an indirect reset's ranges added to U.wr under one take of
 drop_lock while the threads note theirs in their own lists must give the same list and counts as the global order, and
 mark every range. The fixture's lock fails a second take while held, as a thread's first wr_local under drop_lock
 would deadlock.
@@ -36,7 +36,8 @@ static void rt_fatal(const char *m) { puts(m); fflush(stdout); abort(); }
 typedef struct { uint64_t lo, hi, fence; } Wrote;
 typedef struct { uint64_t lo, hi; } Rng;
 #define ALIGN 256u
-static struct { Wrote *wr; int nwr, cwr; int fast; Rng *col; int ncol, ccol; uint64_t repeats; int mode, on;
+#define RNG_C4 1ull
+static struct { Wrote *wr; int nwr, cwr; int fast, opt; Rng *col; int ncol, ccol; uint64_t repeats; int mode, on;
                 uint64_t wr_added, wr_coalesced, fence; } U;
 static void *grow(void *p, int *cap, size_t elem) {
     int n = *cap ? *cap * 2 : 1024;
@@ -57,6 +58,8 @@ static PlatMutex drop_lock;
 static void plat_mutex_lock(PlatMutex *m) { if ((*m)++) rt_fatal("FAIL: a lock taken while held (a deadlock)"); }
 static void plat_mutex_unlock(PlatMutex *m) { (*m)--; }
 static int drop_local;
+static int rt_knob(const char *name, const char *def) { (void)name; return *def == '1'; }   // wr_prune: DKB_RESET_FAST on
+#define RT_KNOB_ON(mode) (mode)
 static int vk_usnap_covers(uint64_t addr, uint64_t n) { (void)addr, (void)n; return 0; }
 static uint64_t marks;
 static void mark(uint64_t addr, uint64_t n) { (void)addr, (void)n, marks++; }
@@ -253,7 +256,103 @@ static int seen_cases(void) {
     return fails;
 }
 
-// TOTK_USNAP_DROP_LOCAL: per submission, random writes (often repeating a thread's previous range, sometimes with an
+// Mixed c4/non-c4 arrival orders in add_range (RNG_C4 bit in Rng.lo) and sort_col parity across fast=0/1.
+typedef struct { uint64_t lo, hi, c4; } MergedRng;
+static int merge_col(MergedRng *out) {
+    int m = 0;
+    for (int i = 0; i < U.ncol;) {
+        uint64_t lo = U.col[i].lo & ~RNG_C4, hi = U.col[i].hi, c4 = U.col[i].lo & RNG_C4;
+        for (i++; i < U.ncol && (U.col[i].lo & ~RNG_C4) <= hi; i++) {
+            c4 |= U.col[i].lo & RNG_C4;
+            if (U.col[i].hi > hi) hi = U.col[i].hi;
+        }
+        out[m++] = (MergedRng){lo, hi, c4};
+    }
+    return m;
+}
+static int c4_seen_cases(void) {
+    int fails = 0;
+    // Case 1: non-c4 followed by c4 upgrades the slot and appends; later non-c4 or c4 repeats are skipped.
+    U.fast = 1, U.ncol = 0, U.repeats = 0;
+    memset(seen, 0, sizeof seen);
+    add_range((Rng){0x400001000ull, 0x400001100ull});
+    add_range((Rng){0x400001000ull | RNG_C4, 0x400001100ull});
+    add_range((Rng){0x400001000ull, 0x400001100ull});
+    add_range((Rng){0x400001000ull | RNG_C4, 0x400001100ull});
+    checks++;
+    if (U.ncol != 2 || U.repeats != 2 || (U.col[1].lo & RNG_C4) == 0)
+        fails++, printf("FAIL: c4 upgrade case ncol=%d repeats=%llu\n", U.ncol, (unsigned long long)U.repeats);
+    // Case 2: c4 followed by non-c4 and c4 skips both.
+    U.ncol = 0, U.repeats = 0;
+    memset(seen, 0, sizeof seen);
+    add_range((Rng){0x400002000ull | RNG_C4, 0x400002100ull});
+    add_range((Rng){0x400002000ull, 0x400002100ull});
+    add_range((Rng){0x400002000ull | RNG_C4, 0x400002100ull});
+    checks++;
+    if (U.ncol != 1 || U.repeats != 2 || (U.col[0].lo & RNG_C4) == 0)
+        fails++, printf("FAIL: c4-first case ncol=%d repeats=%llu\n", U.ncol, (unsigned long long)U.repeats);
+    // Randomized streams: merged (lo, hi, c4) under fast=1 must equal fast=0.
+    static MergedRng m0[50000], m1[50000];
+    for (int round = 0; round < 16; round++) {
+        int n = 1 + (int)(rnd() % 20000), pool = 1 + (int)(rnd() % 1500);
+        for (int i = 0; i < n; i++) {
+            uint64_t k = rnd() % (uint64_t)pool;
+            uint64_t lo = 0x400000000ull + k * ALIGN * (1 + k % 5);
+            uint64_t hi = lo + 16 + (rnd() % 3) * 256;
+            uint64_t c4 = (rnd() % 5 == 0) ? RNG_C4 : 0;
+            given[i] = (Rng){lo | c4, hi};
+        }
+        int nm[2];
+        for (int fast = 0; fast < 2; fast++) {
+            U.fast = fast, U.ncol = 0, U.repeats = 0;
+            memset(seen, 0, sizeof seen);
+            for (int i = 0; i < n; i++) add_range(given[i]);
+            if (fast) {
+                checks++;
+                if ((uint64_t)U.ncol + U.repeats != (uint64_t)n)
+                    fails++, printf("FAIL: c4 round %d ncol+repeats mismatch\n", round);
+            }
+            sort_col();
+            nm[fast] = merge_col(fast ? m1 : m0);
+        }
+        checks++;
+        if (nm[0] != nm[1] || memcmp(m0, m1, (size_t)nm[0] * sizeof *m0))
+            fails++, printf("FAIL: c4 merged mismatch round %d (%d vs %d)\n", round, nm[0], nm[1]);
+    }
+    // sort_col parity between fast=0 and fast=1 with mixed RNG_C4 across span boundaries.
+    static const uint64_t spans[] = {2047, 2048, (1u << 22) - 1, 1u << 22};
+    if (U.ccol < 20000) U.col = realloc(U.col, 20000 * sizeof *U.col), U.ccol = 20000;
+    if (!U.col) return fails + 1;
+    static Rng r[2][20000];
+    for (int s = 0; s < 4; s++)
+        for (int round = 0; round < 6; round++) {
+            int n = 2 + (int)(rnd() % 19998);
+            uint64_t base = 0x200000000ull + rnd() % 4096 * ALIGN;
+            for (int i = 0; i < n; i++) {
+                uint64_t k = i == 0 ? 0 : i == 1 ? spans[s] : rnd() % (spans[s] + 1);
+                uint64_t c4 = (rnd() & 1) ? RNG_C4 : 0;
+                c0[i] = (Rng){(base + k * ALIGN) | c4, base + k * ALIGN + 16 + rnd() % 4096};
+            }
+            for (int fast = 0; fast < 2; fast++) {
+                U.fast = fast, U.ncol = n;
+                memcpy(U.col, c0, (size_t)n * sizeof *c0);
+                sort_col();
+                memcpy(r[fast], U.col, (size_t)n * sizeof *c0);
+            }
+            checks += 2;
+            if (memcmp(r[0], r[1], (size_t)n * sizeof *c0))
+                fails++, printf("FAIL: c4 sort_col span %llu: modes differ\n", (unsigned long long)spans[s]);
+            for (int i = 1; i < n; i++)
+                if ((r[1][i - 1].lo & ~RNG_C4) > (r[1][i].lo & ~RNG_C4)) {
+                    fails++, printf("FAIL: c4 sort_col span %llu: not sorted\n", (unsigned long long)spans[s]);
+                    break;
+                }
+        }
+    U.fast = 0, U.ncol = 0;
+    return fails;
+}
+
+// DKB_USNAP_DROP_LOCAL: per submission, random writes (often repeating a thread's previous range, sometimes with an
 // older fence) noted by six threads. The reference makes them in their global order with drop_local 0 (into U.wr, under
 // the lock); the other with drop_local 1, each into its thread's list, then wr_take with the lists linked in a shuffled
 // order. After wr_prune both lists must be equal, and so must the counts the summary reports.
@@ -314,7 +413,7 @@ static int drop_local_cases(void) {
     return fails;
 }
 
-// vk_usnap_drop_many with TOTK_USNAP_DROP_LOCAL on: per submission, random writes of 20-byte records and runs of them,
+// vk_usnap_drop_many with DKB_USNAP_DROP_LOCAL on: per submission, random writes of 20-byte records and runs of them,
 // some noted by six threads into their lists, the rest by the indirect reset (thread THREADS) in one vk_usnap_drop_many
 // call that adds them to U.wr under drop_lock. The reference makes all of them in their global order into U.wr. After
 // wr_take and wr_prune both lists must be equal, so must the write counts, and every range of the reset is marked.
@@ -368,22 +467,80 @@ static int drop_many_cases(void) {
     return fails;
 }
 
+// wr_prune with a long already-sorted prefix (>= 256 ranges, as vk_usnap_drop_many appends) followed by an unsorted
+// tail: the 3-way merge path must produce the exact same merged list as sorting all ranges together.
+static int sorted_prefix_cases(void) {
+    int fails = 0;
+    Wrote *wr = U.wr;
+    int cwr = U.cwr;
+    done_fence = 0;
+    for (int round = 0; round < 32; round++) {
+        int nold = (int)(rnd() % 600), npref = 256 + (int)(rnd() % 1024), ntail = (int)(rnd() % 800);
+        uint64_t f = (uint64_t)(round + 10);
+        done_fence = f - 3;
+        int n0 = 0, n1 = 0;
+        uint64_t cur = 0x700000000ull;
+        for (int i = 0; i < nold; i++) {
+            cur += 32 + (rnd() % 256);
+            Wrote w = {cur, cur + 16 + (rnd() % 20), f - (rnd() % 5)};
+            ref_wr[n0++] = w, loc_wr[n1++] = w;
+        }
+        cur = 0x700000000ull;
+        for (int i = 0; i < npref; i++) {
+            cur += 20 + (rnd() % 64);
+            Wrote w = {cur, cur + 20, f - (rnd() % 5 == 0 ? 4 : 0)};
+            loc_wr[n1++] = w;
+            ref_wr[n0++] = w;
+        }
+        // Put a reversed pair at the front of ref_wr's new entries so ref_wr always takes the standard full-sort path.
+        for (int i = 0; i < ntail; i++) {
+            uint64_t lo = 0x700000000ull + (rnd() % (1 << 16)) * 4;
+            Wrote w = {lo, lo + 4 + (rnd() % 128), f - (rnd() % 4)};
+            loc_wr[n1++] = w;
+            ref_wr[n0++] = w;
+        }
+        if (npref >= 2) {
+            Wrote tmp = ref_wr[nold];
+            ref_wr[nold] = ref_wr[nold + npref - 1];
+            ref_wr[nold + npref - 1] = tmp;
+        }
+        U.wr = ref_wr, U.cwr = 400000, U.nwr = n0, nwr_sorted = nold, wr_prune();
+        int nr0 = U.nwr;
+        U.wr = loc_wr, U.cwr = 400000, U.nwr = n1, nwr_sorted = nold, wr_prune();
+        int nr1 = U.nwr;
+        checks++;
+        if (nr0 != nr1 || memcmp(ref_wr, loc_wr, (size_t)nr0 * sizeof *ref_wr)) {
+            fails++, printf("FAIL: sorted_prefix round %d: %d vs %d ranges\n", round, nr1, nr0);
+            break;
+        }
+    }
+    U.wr = wr, U.cwr = cwr, U.nwr = 0, nwr_sorted = 0;
+    return fails;
+}
+
 int main(void) {
     int fails = 0;
     U.cwr = 2000000, U.wr = malloc(sizeof *U.wr * (size_t)U.cwr);
     if (!U.wr) return 2;
-    for (int fast = 0; fast < 2; fast++) {
-        U.fast = fast;
-        fails += prune_cases();
-    }
-    fails += sort_cases();
-    fails += col_cases();
-    fails += seen_cases();
-    for (int fast = 0; fast < 2; fast++) {
-        U.fast = fast;
-        fails += coalesce_cases();
-        fails += drop_local_cases();
-        fails += drop_many_cases();
+    for (int opt = 0; opt < 2; opt++) {
+        U.opt = opt;
+        for (int fast = 0; fast < 2; fast++) {
+            U.fast = fast;
+            fails += prune_cases();
+        }
+        fails += sort_cases();
+        if (!opt) {
+            fails += col_cases();
+            fails += seen_cases();
+            fails += c4_seen_cases();
+        }
+        for (int fast = 0; fast < 2; fast++) {
+            U.fast = fast;
+            fails += coalesce_cases();
+            fails += drop_local_cases();
+            fails += drop_many_cases();
+            fails += sorted_prefix_cases();   // wr_prune's sorted-prefix merge (DKB_RESET_FAST), with U.opt 0 and 1
+        }
     }
     printf("usnap prune: %d checks, %d failures\n", checks, fails);
     return fails != 0;
@@ -414,7 +571,7 @@ def main():
     start = source.index('typedef struct WrLocal')
     end = source.index('static _Thread_local WrLocal *wr_mine;', start) + len('static _Thread_local WrLocal *wr_mine;')
     parts += [source[start:end]] + [function(source, s) for s in ('static void wr_local(', 'static void wr_take(void) {')]
-    # drop_locked holds the body drop takes the lock around (TOTK_RESET_BATCH); the source declares it before drop
+    # drop_locked holds the body drop takes the lock around (DKB_RESET_BATCH); the source declares it before drop
     # and defines it after, so its definition is cut out by its full head and put first.
     parts += [function(source, s) for s in ('static void drop_locked(uint64_t addr, uint64_t n, uint64_t fence) {',
                                             'static void drop(', 'void vk_usnap_drop_many(')] + [CASES]

@@ -7,6 +7,8 @@
 #include "nvn_api.h"
 #include "nvn_mode_trace.h"
 #include "platform/platform.h"
+int rt_ab(void) { return 0; }   // nvn_api_cmd.c's DKB_CMD_REC_FAST
+int rt_knob(const char *name, const char *def) { (void)name; return !def || strcmp(def, "0") != 0; }
 
 #define PROC(n) void nvnp_##n(Cpu *)
 PROC(nvnCommandBufferInitialize); PROC(nvnCommandBufferFinalize);
@@ -62,13 +64,13 @@ int hdr_trace_hit(const Cpu *c,const char *name) {(void)c;(void)name;return 0;} 
 void hdr_trace_dump(const char *name,const void *p) {(void)name;(void)p;}
 void nvn_called(uint8_t *seen,const char *name) {(void)seen;(void)name;__atomic_fetch_add(&normal_calls,1,__ATOMIC_RELAXED);}
 int cfg_bool(const char *name) {
-    if(!strcmp(name,"TOTK_CALL_REF"))return 0;   // nvn_api_cmd.c inline_recording: copies, as before
-    if(strcmp(name,"TOTK_NVN2_MODE_TRACE"))abort();__atomic_fetch_add(&config_calls,1,__ATOMIC_RELAXED);return on;
+    if(!strcmp(name,"DKB_CALL_REF"))return 0;   // nvn_api_cmd.c inline_recording: copies, as before
+    if(strcmp(name,"DKB_NVN2_MODE_TRACE"))abort();__atomic_fetch_add(&config_calls,1,__ATOMIC_RELAXED);return on;
 }
 int cfg_int(const char *name) {
     __atomic_fetch_add(&config_int_calls,1,__ATOMIC_RELAXED);
-    if(!strcmp(name,"TOTK_NVN2_MODE_TRACE_START_MS"))return configured_start;
-    if(!strcmp(name,"TOTK_NVN2_MODE_TRACE_DURATION_MS"))return configured_duration;
+    if(!strcmp(name,"DKB_NVN2_MODE_TRACE_START_MS"))return configured_start;
+    if(!strcmp(name,"DKB_NVN2_MODE_TRACE_DURATION_MS"))return configured_duration;
     abort();
 }
 uint64_t plat_now_ns(void) {

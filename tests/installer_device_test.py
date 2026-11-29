@@ -41,10 +41,10 @@ def test_ini_choice_wins(tmp_path):
     machine(tmp_path, 'AMD Ryzen 7 5800X3D 8-Core Processor', 15.5, 8)
     dest = tmp_path / 'game'
     dest.mkdir()
-    (dest / 'totk.ini').write_text('[display]\n# device_profile = auto\ndevice_profile = legion_go_s\n')
+    (dest / 'dkb.ini').write_text('[display]\n# device_profile = auto\ndevice_profile = legion_go_s\n')
     found = device.detect(dest, env={'DKB_DEVICE_SYSROOT': str(tmp_path)})
     assert found['profile'] == 'legion_go_s' and found['set']
-    assert device.detected_text(found, Catalog('en')).startswith('Device profile from totk.ini: Lenovo Legion Go S')
+    assert device.detected_text(found, Catalog('en')).startswith('Device profile from your settings: Lenovo Legion Go S')
 
 
 def test_every_language_has_every_text():

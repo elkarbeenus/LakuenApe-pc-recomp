@@ -1,13 +1,14 @@
 // Adapted from MacNativeGames games/totk/runtime/input.c and hid_feedback.c @ b75be8cf (MIT, Copyright (c) 2026
 // MacNativeGames contributors).
 // nn::hid overrides: one connected controller fed by input_poll (gamepad and keyboard,
-// runtime/input_win.c; nothing pressed with TOTK_INPUT=none). Docked (default) it is a full-key controller as player 1 (id 0, style bit 0); with
-// TOTK_OPERATION_MODE=handheld it is the handheld controller (id 0x20, style bit 1) and player 1 is not connected,
+// runtime/input_win.c; nothing pressed with DKB_INPUT=none). Docked (default) it is a full-key controller as player 1 (id 0, style bit 0); with
+// DKB_OPERATION_MODE=handheld it is the handheld controller (id 0x20, style bit 1) and player 1 is not connected,
 // which is the controller the game reads in that mode. Mouse and keyboard report no input. The controller has two
-// vibration devices (left, right) played on the gamepad's motors (TOTK_RUMBLE=0: none) and a six-axis sensor fed by
-// the gamepad's gyro and accelerometer (TOTK_MOTION=0, live: reads at rest). State layouts follow libnx HID.
+// vibration devices (left, right) played on the gamepad's motors (DKB_RUMBLE=0: none) and a six-axis sensor fed by
+// the gamepad's gyro and accelerometer (DKB_MOTION=0, live: reads at rest). State layouts follow libnx HID.
 // Player 2 (coop = 1, the default): a second gamepad (input_poll2) is a full-key controller as No.2 (id 1), connected
-// while that pad is; it has no vibration or six-axis sensor of its own. Bananza's two-player mode puts Pauline on it.
+// while that pad is. Its vibration devices play on that gamepad's two motors (input_rumble2); it has no six-axis sensor
+// of its own (reads at rest). Bananza's two-player mode puts Pauline on it, and the game also reads it in single-player.
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -72,13 +73,14 @@ static void ov_supported_styles(Cpu *c) {
     plat_mutex_unlock(&lock);
 }
 
+static volatile int32_t p2_on;   // player 2's gamepad is connected (as of the last player2 call)
+
 // Player 2's state (input_poll2); 1 while connected, logged on each change. s may be NULL.
 static int player2(NpadState *s) {
     NpadState t;
     if (!s) s = &t;
     int on = input_poll2(&s->buttons, &s->lx, &s->ly, &s->rx, &s->ry);
-    static volatile int32_t was;
-    if (plat_xchg32(&was, on) != on) rt_log("hid: player 2 (No.2, full-key) %s", on ? "connected" : "disconnected");
+    if (plat_xchg32(&p2_on, on) != on) rt_log("hid: player 2 (No.2, full-key) %s", on ? "connected" : "disconnected");
     return on;
 }
 
@@ -231,7 +233,7 @@ static void once(volatile int32_t *flag, const char *fmt, uint32_t v) {
     if (!plat_xchg32(flag, 1)) rt_log(fmt, v);
 }
 
-// TOTK_RUMBLE_STRENGTH (percent, 0..300, default 130; 0 = off) and TOTK_RUMBLE_CURVE (exponent on the amplitude, 0.2..1.5,
+// DKB_RUMBLE_STRENGTH (percent, 0..300, default 130; 0 = off) and DKB_RUMBLE_CURVE (exponent on the amplitude, 0.2..1.5,
 // default 0.6). HD rumble is strong at low amplitude, an ERM motor hardly turns there, so weak values are lifted by the
 // curve (0.1 -> 0.25) and the strength scales the result (saturating at 65535; 0.66 and up reach full drive at 130 %).
 // Both are live settings (the menu): read again whenever cfg_version changes.
@@ -246,8 +248,9 @@ static void rumble_cfg(void) {
     unsigned v = cfg_version();
     if (v == rumble_cfg_seen) return;
     rumble_cfg_seen = v;
-    rumble_strength = cfg_float("TOTK_RUMBLE_STRENGTH", 0, 300) / 100;
-    rumble_curve = cfg_float("TOTK_RUMBLE_CURVE", 0.2f, 1.5f);
+    rumble_strength = cfg_float("DKB_RUMBLE_STRENGTH", 0, 300) / 100;
+    rumble_curve = cfg_float("DKB_RUMBLE_CURVE", 0.2f, 1.5f);
+    input_hd_set_enabled(rumble_strength > 0 && !env_zero("DKB_RUMBLE"));   // the master switch, RenHDrum included
     int trig = input_rumble_triggers_enabled();
     if (!plat_xchg32(&rumble_cfg_logged, 1))
         rt_log("hid: rumble strength %.0f%%, curve %.2f, triggers %s", rumble_strength * 100, rumble_curve, trig ? "on" : "off");
@@ -265,7 +268,7 @@ static uint32_t handle_id(Cpu *c, const char *fn) {
 }
 
 // int GetVibrationDeviceHandles(VibrationDeviceHandle *out, int count, const NpadIdType &id, NpadStyleSet style):
-// utility::GetVibrationDeviceHandles' table, the first style bit in its order; none with TOTK_RUMBLE=0.
+// utility::GetVibrationDeviceHandles' table, the first style bit in its order; none with DKB_RUMBLE=0.
 static void ov_vibration_handles(Cpu *c) {
     uint32_t *out = arg_p(c, 0), style = (uint32_t)arg_x(c, 3);
     int max = (int)arg_x(c, 1);
@@ -275,7 +278,7 @@ static void ov_vibration_handles(Cpu *c) {
     static volatile int32_t asked;
     rumble_cfg();
     // strength 0 keeps the devices (silent), so the menu can turn rumble up again
-    if (env_zero("TOTK_RUMBLE")) { once(&asked, "hid: no vibration devices (TOTK_RUMBLE=%u)", 0); ret_x(c, 0); return; }
+    if (env_zero("DKB_RUMBLE")) { once(&asked, "hid: no vibration devices (DKB_RUMBLE=%u)", 0); ret_x(c, 0); return; }
     static const struct { uint8_t bit, n; uint32_t base; } t[] = {
         {0, 2, 0x3}, {1, 2, 0x4}, {2, 2, 0x5}, {3, 1, 0x6}, {4, 1, 0x10007}, {5, 1, 0x8}, {10, 1, 0xd}, {8, 2, 0x4},
         {30, 2, 0x21}, {29, 2, 0x20}};
@@ -290,7 +293,7 @@ static void ov_vibration_handles(Cpu *c) {
 }
 
 // int GetSixAxisSensorHandles(SixAxisSensorHandle *out, int count, const NpadIdType &id, NpadStyleSet style):
-// utility::GetSixAxisSensorHandle's order (one sensor per style, two for the Joy-Con pair). Also with TOTK_MOTION=0: the
+// utility::GetSixAxisSensorHandle's order (one sensor per style, two for the Joy-Con pair). Also with DKB_MOTION=0: the
 // sensor then reads at rest (six_fill), so the menu can turn motion on while the game runs.
 static void ov_six_axis_handles(Cpu *c) {
     uint32_t *out = arg_p(c, 0), style = (uint32_t)arg_x(c, 3);
@@ -320,19 +323,25 @@ static const uint32_t *need_handle(const void *p, const char *fn) {
     return p;
 }
 
-// The vibration device (0 left, 1 right) a handle names on the connected controller, or -1 (logged once).
+// The vibration device a handle names on a connected controller, or -1 (logged once): 0 and 1 are player 1's left and
+// right, 2 and 3 player 2's (npad index 1, only while its gamepad is connected).
 static int vibration_side(const uint32_t *h, const char *fn) {
     uint32_t v = *need_handle(h, fn), dev = v >> 16 & 0xff;
     if ((v & 0xff) == pad_style_index() && (v >> 8 & 0xff) == pad_id() && dev < 2) return (int)dev;
+    if ((v & 0xff) == STYLE_INDEX_FULL_KEY && (v >> 8 & 0xff) == 1 && dev < 2 && allowed2 && p2_on) {
+        static volatile int32_t logged2;
+        if (!plat_xchg32(&logged2, 1)) rt_log("hid: player 2 vibration goes to its gamepad");
+        return 2 + (int)dev;
+    }
     static volatile int32_t warned;
     once(&warned, "hid: vibration call for handle %#x, not a device of the connected controller: ignored", v);
     return -1;
 }
 
 static PlatMutex vib_lock = PLAT_MUTEX_INIT;
-static VibrationValue vib_last[2] = {{0, 160, 0, 320}, {0, 160, 0, 320}};   // vib_lock
-static uint64_t vib_at[2], sent_at;                                          // vib_lock
-static uint16_t sent_low, sent_high;                                         // vib_lock
+static VibrationValue vib_last[4] = {{0, 160, 0, 320}, {0, 160, 0, 320}, {0, 160, 0, 320}, {0, 160, 0, 320}};   // vib_lock: [player * 2 + side]
+static uint64_t vib_at[4], sent_at[2];                                       // vib_lock
+static uint16_t sent_low[2], sent_high[2];                                   // vib_lock
 static int vib_allowed = 1;                                                  // vib_lock: PermitVibration
 
 static float clamp01(float v) { return v > 0 ? (v < 1 ? v : 1) : 0; }   // NaN -> 0
@@ -345,12 +354,12 @@ static float light_share(float f) { return f > 160 ? (f < 320 ? log2f(f / 160) :
 // (high) motor (light_share) and add up as energy per motor (root of the summed squares); the stronger side drives each
 // motor. A side the game has not updated for 250 ms is silent. Each send lasts 250 ms and is renewed every 50 ms while
 // the game streams, so the pad stops by itself when the game stops sending (pause, freeze). Under vib_lock.
-static void rumble_update(uint64_t now) {
+static void rumble_update_pad(uint64_t now, int pl) {
     float heavy = 0, light = 0, hd[2][4] = {{0, 160, 0, 320}, {0, 160, 0, 320}};   // hd: both sides' VibrationValues
     rumble_cfg();
     for (int s = 0; s < 2 && vib_allowed; s++) {
-        if (!vib_at[s] || now - vib_at[s] > RUMBLE_STALE_NS) continue;
-        const VibrationValue *v = &vib_last[s];
+        if (!vib_at[pl * 2 + s] || now - vib_at[pl * 2 + s] > RUMBLE_STALE_NS) continue;
+        const VibrationValue *v = &vib_last[pl * 2 + s];
         float al = clamp01(v->amp_low), ah = clamp01(v->amp_high), sl = light_share(v->freq_low), sh = light_share(v->freq_high);
         float h = sqrtf(al * (1 - sl) * al * (1 - sl) + ah * (1 - sh) * ah * (1 - sh));
         float l = sqrtf(al * sl * al * sl + ah * sh * ah * sh);
@@ -365,14 +374,22 @@ static void rumble_update(uint64_t now) {
         static const float neutral[2][4] = {{0, 160, 0, 320}, {0, 160, 0, 320}};
         memcpy(hd, neutral, sizeof hd);
     }
-    input_rumble_stream(hd);   // a Switch 2 controller over Bluetooth takes every value, unthrottled (switch2.c)
-    static float sent_hd[2][4];
-    int changed = lo != sent_low || hi != sent_high || memcmp(hd, sent_hd, sizeof hd), on = lo || hi;
-    if (changed ? on && now - sent_at < RUMBLE_MIN_GAP_NS : !on || now - sent_at < RUMBLE_REFRESH_NS) return;
-    input_rumble(lo, hi, on ? RUMBLE_MS : 0);
-    input_rumble_hd(hd, on ? RUMBLE_MS : 0);
-    memcpy(sent_hd, hd, sizeof hd);
-    sent_low = lo, sent_high = hi, sent_at = now;
+    if (!pl) input_rumble_stream(hd);   // a Switch 2 controller over Bluetooth takes every value, unthrottled (switch2.c)
+    static float sent_hd[2][2][4];   // [player]
+    int changed = lo != sent_low[pl] || hi != sent_high[pl] || memcmp(hd, sent_hd[pl], sizeof hd), on = lo || hi;
+    if (changed ? on && now - sent_at[pl] < RUMBLE_MIN_GAP_NS : !on || now - sent_at[pl] < RUMBLE_REFRESH_NS) return;
+    if (pl) input_rumble2(lo, hi, on ? RUMBLE_MS : 0);   // player 2: the two-motor path only
+    else {
+        input_rumble(lo, hi, on ? RUMBLE_MS : 0);
+        input_rumble_hd(hd, on ? RUMBLE_MS : 0);
+    }
+    memcpy(sent_hd[pl], hd, sizeof hd);
+    sent_low[pl] = lo, sent_high[pl] = hi, sent_at[pl] = now;
+}
+
+static void rumble_update(uint64_t now) {
+    rumble_update_pad(now, 0);
+    rumble_update_pad(now, 1);
 }
 
 static void play(int side, const VibrationValue *v) {
@@ -389,6 +406,10 @@ static void play(int side, const VibrationValue *v) {
                (double)c.amp_low, (double)c.freq_low, (double)c.amp_high, (double)c.freq_high);
     uint64_t now = kern_now_ns();
     plat_mutex_lock(&vib_lock);
+    if (side < 2) {   // player 1, raw values; PermitVibration(false) silences RenHDrum too
+        if (vib_allowed) input_hd_vibration(side, c.amp_low, c.freq_low, c.amp_high, c.freq_high);
+        else input_hd_vibration(side, 0, 160, 0, 320);
+    }
     vib_last[side] = c;
     vib_at[side] = now;
     rumble_update(now);
@@ -438,7 +459,7 @@ static void ov_vib_info(Cpu *c) {
     VibrationDeviceInfo *out = arg_p(c, 0);
     if (!out) rt_fatal("nn::hid::detail::GetVibrationDeviceInfo: null output");
     int side = vibration_side(arg_p(c, 1), "GetVibrationDeviceInfo");
-    *out = side >= 0 ? (VibrationDeviceInfo){1, (uint32_t)side + 1} : (VibrationDeviceInfo){0, 0};
+    *out = side >= 0 ? (VibrationDeviceInfo){1, (uint32_t)(side & 1) + 1} : (VibrationDeviceInfo){0, 0};
     ret_x(c, 0);
 }
 
@@ -465,6 +486,7 @@ static void ov_vib_permit(Cpu *c) {
     int on = (arg_x(c, 0) & 0xff) != 0;
     plat_mutex_lock(&vib_lock);
     vib_allowed = on;
+    input_hd_permit(on);
     rumble_update(kern_now_ns());
     plat_mutex_unlock(&vib_lock);
     ret_x(c, 0);
@@ -500,7 +522,7 @@ static void ov_six_stop(Cpu *c) {
 }
 
 // All max entries, newest first: the game reads all 16 it asks for and ignores the count (main+0x2a268e0). A short
-// history repeats its oldest sample. No motion (sensor not started, no gamepad, one without a gyro, TOTK_MOTION=0):
+// history repeats its oldest sample. No motion (sensor not started, no gamepad, one without a gyro, DKB_MOTION=0):
 // a controller lying still, not marked connected.
 static int six_fill(MotionState *s, int max, const uint32_t *h, const char *fn) {
     if (max <= 0) return 0;

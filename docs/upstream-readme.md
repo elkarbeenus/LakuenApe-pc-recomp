@@ -1,4 +1,3 @@
-<!-- The upstream project's README as it stood when this fork took it; README.md describes the fork. -->
 # DKB Recomp
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
@@ -7,6 +6,8 @@
 [![Help wanted](https://img.shields.io/github/issues/Lucas-blip-png/dkb-pc-recomp/help%20wanted?label=help%20wanted)](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues?q=is%3Aopen+label%3A%22help+wanted%22)
 [![Discussions](https://img.shields.io/github/discussions/Lucas-blip-png/dkb-pc-recomp)](https://github.com/Lucas-blip-png/dkb-pc-recomp/discussions)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support%20the%20work-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/lucasblippng)
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-support-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Lucas-blip-png)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/kCkDsqu37y)
 
 **DKB Recomp** is a static recompilation of *Donkey Kong Bananza* (Nintendo Switch 2, 2025) into a native Windows
 x86-64 application with a Vulkan renderer. There is no emulator at run time: the game's ARM64 code is translated to C
@@ -25,25 +26,62 @@ As far as we know, no other static recompilation of a Switch 2 game is public.
 ## Status
 
 **Playable on recent NVIDIA cards, well past the first level.** Players report runs through layer -101, sublayer 200,
-the Glacier layer, Snow World (Layer 500) and the Tempest layer. The current release is 0.3.0. The
-[latest release](https://github.com/Lucas-blip-png/dkb-pc-recomp/releases/latest) carries an installer that
-builds the game from your own dump: [docs/installer.md](docs/installer.md). What still fails:
+the Glacier layer, Snow World (Layer 500), the Resort and the Tempest layer. The current release is 0.5.4
+(28 November), which makes RecompLauncher build and start the game on Windows; 0.5.3 brought amiibo from your own
+tag files, selectable button prompts and a Player 2 controller, NVIDIA DLSS Frame Generation, Chinese, fewer shader
+stalls and an opt-in low-spec profile. The [latest release](https://github.com/Lucas-blip-png/dkb-pc-recomp/releases/latest) carries
+`DKB-Launcher.exe`, one small Windows file that installs the build tools, builds the game from your own dump (`.nup`,
+`.nx` or folders) and updates in place with one click. It also has the setup zip, a Linux AppImage, and a
+macOS preview: [docs/installer.md](docs/installer.md).
 
-- Device lost on NVIDIA in the Glacier rock ride ([#196](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues/196))
-  and in Layer 500 ([#197](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues/197)): one bug, with the same draw in
-  flight in both. Fast-linked pipelines and the pipeline cache are ruled out; a recorded crashing run is being replayed.
-- Device lost on AMD cards with AMD's Windows driver. On 0.3.0, `vk_recorder = 0` in `dkb.ini` stopped it for three
-  players (#84, #155, #142), then #124 and #123, and it is the default on `bananza` since d161f88. Other AMD reports
-  wait for a retest (#176, #193, #206). GPU hangs under RADV on Linux are still open (#99, #122, #198, #204).
-- Guest crashes in later areas (#148, #157, #136, #218, #229).
-- Missing effects in the Tempest layer (falling golden hail, tornadoes: #221, #183).
-- Heavy scenes below 60 fps (#141, #156, #194, #207). On `bananza` (70c1b4a) new defaults raise our heavy test scene
-  from about 53 to 58 fps and halve the frames over 25 ms; a stall of about 0.45 s on area loads is left. See
-  [docs/dkb-lowend.md](docs/dkb-lowend.md).
-- A soft 3D picture: the game's dynamic resolution draws the scene at 2/3 of the output (1280x720 at 1080p, #210).
-  On `bananza` (9190e6b), `scene_res = full` draws it at the output size.
+New in 0.5.4:
+- RecompLauncher on Windows builds and starts the game (the setup gets its own temporary folder when `TEMP` is missing).
+- Replay threads on by default for discrete AMD GPUs under RADV (#570), and diagnostics for stalls and audio (#575, #576).
 
-Progress, day by day: [docs/devlog.md](docs/devlog.md). Last updated: 13 November 2026.
+New in 0.5.3:
+- Amiibo from your own tag dumps (F1 > Amiibo, #567), button prompt style and Player 2 controller rows (#569),
+  `frame_gen_by = dlss` on RTX 40 or newer (#561), Simplified Chinese (#553, #554) and gyro under Steam Input (#551).
+- Shader pipelines precompiled before start (#564), many replay speed-ups (#529 to #544) and ten guest registers in C locals.
+- `preset = lowspec` and its opt-in settings for integrated GPUs, ported from evolis-game's low-spec fork
+  ([docs/dkb-lowend.md](docs/dkb-lowend.md)).
+
+New in 0.5.2:
+- Settings are `DKB_*` and files `dkb.*`; `TOTK_*` variables are ignored, and `totk.ini` is copied to `dkb.ini` once.
+- Fixes for the black shards on the Feast Layer muck (#439), the missing grass on Linux (#462), nearly full 4 GB cards
+  (#437) and GPUs that share system memory (#497).
+- Draw merge on by default (#468), 4 replay threads from 6 logical processors, Switch 2 controllers on USB without
+  Steam (#496), `pad_background` (#502) and `pad_shortcuts` (#516).
+
+New in 0.5.0:
+- Performance presets (`preset = 1..5` or `recommended`, F1 menu "Preset") and expected frame rates per hardware tier:
+  [docs/requirements.md](docs/requirements.md).
+- `dlss_mode` picks the DLSS and FSR quality mode by name. The setup can fetch NVIDIA's DLSS DLL or AMD's FSR 4 after
+  you accept their licenses.
+- Local co-op with a second gamepad as Pauline (#240), Thai on 3.2.0 (#180), and 16:10 screens (#249).
+- Prompts follow your button swaps (#416, #440), and a start-up screen shows progress (#430).
+- Entering a level stalls about half as long on Windows with NVIDIA (#442).
+- 4 to 7 thread CPUs stall less: draws cost about 14% less to record, and level transitions no longer starve the
+  replay.
+- `replay_threads` is on by default on every discrete AMD card on the proprietary driver.
+- Crash fixes: a 1.0.0 banana pickup crash (#428), a layer-change crash (#443, #204), and EmeraldRush with
+  `realtime = 1` (#411).
+- Setup and launcher work: RomFS in place (#305), the packed shader cache, Uninstall, `--set`, `--play`, and every
+  cache kept inside the install folder (#402).
+
+The full list, with credits, is in the release notes. What still fails:
+
+- GPU hangs under RADV on Linux (#99, #122, #198, #204), and a driver fault on Intel Arc (#3).
+- Black shards where salt, acid or muck meets slime (#139, #266, #387, #439).
+- Guest crashes without a reproduction here (#126, #148), and a device loss on an RTX 5080 at B1000 (#336).
+- Hitches in the Resort and Tempest layers on 4 GB cards (#437; `preset = 1` or `astc_bc = 1`).
+- Heavy scenes stay around 40 to 45 fps on CPUs with 4 to 6 threads ([docs/dkb-lowend.md](docs/dkb-lowend.md)).
+- Text is soft above 1080p unless `scene_res = full` (#214).
+
+Earlier releases: 0.4.0 fixed the Snow World and Glacier device loss on NVIDIA and the AMD Windows device loss.
+0.4.1 added the FSR 3.1 and FSR 4 upscalers, frame generation, CRT and window filters, and Polish. 0.4.2 cut
+stalls in heavy scenes, on first runs and on CPUs with few threads.
+
+RecompLauncher on Linux and macOS: [docs/recomp-launcher.md](docs/recomp-launcher.md). Progress, day by day: [docs/devlog.md](docs/devlog.md). Last updated: 20 November 2026.
 
 | Phase | | State |
 | --- | --- | --- |
@@ -52,7 +90,7 @@ Progress, day by day: [docs/devlog.md](docs/devlog.md). Last updated: 13 Novembe
 | F2 NVN 2 | ✅ | 700 NVN 2 entry points answered; the game loop runs. 51 new command buffer calls (mesh shaders, VRS, DLSS, push constants…) are accepted but not recorded yet. |
 | F3 Shaders | ✅ | All 4,820 Ampere shader stages of the first 3D scene go through Eglantine's Ampere-to-Maxwell lowering and TotK Recomp's translator to SPIR-V. |
 | F4 Vulkan | ✅ | The title screen and the tutorial's 3D scene render. |
-| F5 Playable | ✅ | Controller, guide movies (VP9), push constants, installer and releases 0.1.0 to 0.3.0. |
+| F5 Playable | ✅ | Controller, guide movies (VP9), push constants, installer and releases 0.1.0 to 0.4.0. |
 | F6 Stability | 🚧 | Device lost on NVIDIA and AMD, RADV hangs and guest crashes in later areas. |
 | F7 Performance | 🚧 | A heavy scene runs at about 58 fps on `bananza`, with a stall of about 0.45 s on area loads. |
 | F8 Image | 🚧 | Missing effects, some textures and terrain details. |
@@ -90,7 +128,7 @@ being worked on right now.
 
 - [#3](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues/3) **Test on your GPU.** Everything so far was checked
   on one NVIDIA card. Runs on AMD, Intel and other NVIDIA cards, with logs, show what breaks there.
-- [#7](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues/7) **Play past the tutorial** and report where it stops.
+- **Play as far as you can** and report where it stops, with the crash form.
 - [#9](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues/9) **The GPU fault after the first guide movie**: seen
   on three NVIDIA drivers (617.14, 617.42, 621.01); runs on AMD and Intel would show whether it is NVIDIA's.
 
@@ -111,15 +149,23 @@ Your first contribution, step by step:
 Before you open a pull request, read [CONTRIBUTING.md](CONTRIBUTING.md). Its hard rule: nothing that came out of the
 game goes into the repository, not in commits, issues or pull requests. Run `python tools/check_content.py --staged`
 before committing; CI runs the same check. Questions go to
-[Discussions](https://github.com/Lucas-blip-png/dkb-pc-recomp/discussions). Everyone taking part follows the
+[Discussions](https://github.com/Lucas-blip-png/dkb-pc-recomp/discussions) or the
+[Discord server](https://discord.gg/kCkDsqu37y) (#help, #bugs, and #brasil in Portuguese). Everyone taking part follows the
 [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Support the project
 
 If you want to support the work without writing code, tips go to
-[ko-fi.com/lucasblippng](https://ko-fi.com/lucasblippng). A tip pays for time on the project; it buys no game files,
-builds or early access, and everything stays open source here. Starring the repository and sharing it with people who
-know GPUs, ARM64 or the Switch also helps.
+[ko-fi.com/lucasblippng](https://ko-fi.com/lucasblippng) or [GitHub Sponsors](https://github.com/sponsors/Lucas-blip-png),
+once or monthly. The current goal, US$20 a month, pays for the Claude Pro plan used for reviews, tests and much of the
+lifter and renderer work; its progress bar is on both pages. A tip pays for time on the project; it buys no game files, builds or early access, and everything stays open
+source here.
+
+Help that costs nothing counts as much:
+- Test on hardware we don't have (AMD and Intel GPUs, handhelds, 4-thread CPUs) and post the numbers in #3 or on Discord.
+- When something breaks, attach `logs/dkb.log`; for a bug at one spot, your `profile/save` folder (zipped) and an input
+  recording (`input_record` in `dkb.ini`) let us replay it here.
+- Star the repository and share it with people who know GPUs, ARM64 or the Switch.
 
 ## Building from source
 
@@ -135,7 +181,7 @@ The toolchain is TotK Recomp's ([docs/building.md](docs/building.md)): MSYS2 UCR
 ```
 
 Everything the build writes stays under `build\` and `generated\`, which git ignores. The game commits about 14 GB (13.5 GiB at the start and
-13.75 GiB after 40 minutes, rising about 6 MB per minute; longer sessions are untested), so 16 GB of RAM plus a large page file is the minimum for now and 32 GB is comfortable. Running and testing: [docs/dkb-testing.md](docs/dkb-testing.md).
+13.75 GiB after 40 minutes, rising about 6 MB per minute; longer sessions are untested), so 16 GB of RAM plus a large page file is the minimum for now and 32 GB is comfortable. System requirements and measured frame rates: [docs/requirements.md](docs/requirements.md). Running and testing: [docs/dkb-testing.md](docs/dkb-testing.md).
 
 ## FAQ
 
@@ -147,6 +193,15 @@ crash. Follow the
 **Is there a download?** Of the installer, on the [release page](https://github.com/Lucas-blip-png/dkb-pc-recomp/releases/latest).
 The executable is made from the game's own code, so it cannot be shared. Everyone builds it from their own dump; the
 installer does this for you ([docs/installer.md](docs/installer.md)).
+
+**How do I install and update on Windows?** From the first release that carries it, download `DKB-Launcher.exe` once,
+put it in a folder of its own and start it. It downloads the build tools (checked by SHA-256) into `DKB-Recomp` beside
+itself, asks for your dump and the install folder, and builds the game. After that it opens on Play, looks for a new
+release at each start, shows what is new and updates with one click: the new tools are downloaded and checked, the old
+version stays until the new one has started, and only the steps whose inputs changed run again; saves (`profile/`)
+and `dkb.ini` are kept. A tick box on that screen (or `DKB_NO_UPDATE_CHECK=1`) turns the check off; the only request
+is to GitHub's release API. The setup zip keeps working as before ([docs/installer.md](docs/installer.md), "Launcher
+and updates").
 
 **Which version of the game?** Base 1.0.0 and update 3.2.0 (title version 458752, the newest). The installer takes either a `.nup` file (the container Eglantine and Eden load; with the 3.2.0 update inside it builds 3.2.0) or ExeFS and RomFS folders. Other updates are refused by their hashes. The 3.2.0 build installs and boots, and holds 60 fps for 150 s at the start on an RTX 5060 Ti, but nobody has played it yet. Add-on content (DLC) has a reader (an `aoc-<n>` folder beside the executable, [docs/dkb-testing.md](docs/dkb-testing.md)) checked against synthetic packs and a real one, but it has not been tried in the game.
 

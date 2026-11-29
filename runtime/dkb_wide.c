@@ -11,6 +11,7 @@
 
 static unsigned wide_output[2] = {2880, 1620};
 static int wide_enabled;
+static int tall_ui;   // Vert+ is on: the UI keeps a centred 16:9 area and wants the taller overlay
 static int image_full;   // dkb_wide_scene switched render3d on: 3.2.0's 3D image is the display size
 
 // The game's render-target pool is a fixed 200 MiB sized for 2880x1620 (main+0x458adc in
@@ -37,17 +38,38 @@ int dkb_wide_output(unsigned out[2]) {
     return wide_enabled;
 }
 
-// TOTK_SCENE_RES: "auto" leaves the game's dynamic resolution alone. "full" (ratio 1.0) or a ratio from 1.0 to 3.0
+// A romfs-patches-<w>x<h> overlay fits this display: wider than 16:9, or taller with Vert+ (its background panes
+// fill the bands above and below the 16:9 area).
+int dkb_ui_overlay(void) { return wide_enabled || tall_ui; }
+
+float dkb_dlss_mode_ratio(const char *mode) {
+    static const struct { const char *name; float ratio; } modes[] = {
+        {"dlaa", 1.0f}, {"quality", 1.5f}, {"balanced", 1.724f}, {"performance", 2.0f}, {"ultra_performance", 3.0f}};
+    for (size_t i = 0; i < sizeof modes / sizeof *modes; i++)
+        if (!strcmp(mode, modes[i].name)) return modes[i].ratio;
+    return 0;
+}
+
+// DKB_SCENE_RES: "auto" leaves the game's dynamic resolution alone. "full" (ratio 1.0) or a ratio from 1.0 to 4.0
 // draws the 3D scene at the virtual display divided by that ratio: the patched store in the controller at main
 // 3c12b4 (patches-dkb100.txt, set dkbscene) loads the ratio from page +0x118. Under emulation the game's own
 // control settles at 1.5, so the pool the game sizes for that 3D size (page +0x110) grows by (1.5 / ratio)^2.
 // Returns the ratio in effect, 0 for auto. Needs the dkbwide pool word, so it runs after that set is configured.
 static float dkb_scene_ratio(void) {
-    const char *value = cfg_value("TOTK_SCENE_RES");
+    const char *value = cfg_value("DKB_SCENE_RES");
     float ratio = 0;
     char tail;
+    // dlss_mode names a ratio for the temporal upscalers, and applies only while scene_res is auto
+    const char *up = cfg_value("DKB_UPSCALER");
+    if (!strcmp(value, "auto") && (!strcmp(up, "dlss") || !strcmp(up, "fsr3") || !strcmp(up, "fsr4")) &&
+        (ratio = dkb_dlss_mode_ratio(cfg_value("DKB_DLSS_MODE"))) != 0) {
+        static int logged;
+        if (!logged++) rt_log("Bananza resolution: dlss_mode = %s sets the 3D scene ratio %.3f (scene_res is auto)",
+                              cfg_value("DKB_DLSS_MODE"), ratio);
+        return ratio;
+    }
     if (!strcmp(value, "full")) ratio = 1.0f;
-    else if (sscanf(value, "%f%c", &ratio, &tail) != 1 || ratio < 1.0f || ratio > 3.0f) ratio = 0;
+    else if (sscanf(value, "%f%c", &ratio, &tail) != 1 || ratio < 1.0f || ratio > 4.0f) ratio = 0;
     return ratio;
 }
 
@@ -72,13 +94,13 @@ static uint32_t dkb_scene_pool(uint32_t pool, float ratio) {
     return (uint32_t)(bytes < 0x80000000u ? bytes : 0x80000000u);   // 2 GiB at most (7680x4320 at ratio 1.0 would ask 3.1)
 }
 
-// TOTK_OUTPUT_RES as dkb_wide_init accepts it; 0 for any other value (dkb_wide_init says why). Shapes from 16:10 to
+// DKB_OUTPUT_RES as dkb_wide_init accepts it; 0 for any other value (dkb_wide_init says why). Shapes from 16:10 to
 // 16:9 need no setting (Vert+, vert_plus); wider than 16:9 needs ultrawide = 1.
 static int dkb_output_size(unsigned *width, unsigned *height) {
-    int allow_wide = cfg_bool("TOTK_ULTRAWIDE");
+    int allow_wide = cfg_bool("DKB_ULTRAWIDE");
     char tail;
-    return sscanf(cfg_value("TOTK_OUTPUT_RES"), "%ux%u%c", width, height, &tail) == 2 && *width >= 1280 &&
-           *width <= 7680 && *height >= 720 && *height <= 4320 && !(*width % 2) && !(*height % 2) &&
+    return sscanf(cfg_value("DKB_OUTPUT_RES"), "%ux%u%c", width, height, &tail) == 2 && *width >= 640 &&
+           *width <= 7680 && *height >= 360 && *height <= 4320 && !(*width % 2) && !(*height % 2) &&
            *width * 10 >= *height * 16 && (allow_wide || *width * 9 <= *height * 16);
 }
 
@@ -192,7 +214,7 @@ void dkb_native_aa_live(void) {
     native_seen = v;
     if (native_set == -2) native_set = rt_patch_set("dkbnative");
     if (native_set < 0) return;
-    const char *up = cfg_value("TOTK_UPSCALER");
+    const char *up = cfg_value("DKB_UPSCALER");
     int want = scene_ratio_now > 0 && scene_ratio_now < 1.0005f &&
                (!strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "dlss"));
     if (want == native_on) return;
@@ -203,7 +225,7 @@ void dkb_native_aa_live(void) {
 }
 
 void dkb_wide_init(void) {
-    wide_enabled = 0;
+    wide_enabled = 0, tall_ui = 0;
     scene_ratio_now = 0, image_full = 0;
     native_set = -2, native_on = 0;   // the set is off at start (the generated default) and chosen below
     wide_output[0] = 2880;
@@ -228,9 +250,9 @@ void dkb_wide_init(void) {
     if (!dkb_output_size(&width, &height)) {
         rt_patch_switch(set, 0);
         // Sizes narrower than 16:10 (4:3, 5:4) never pass, ultrawide or not: say so instead of hinting at 16:9 (#403).
-        rt_log("Bananza resolution: output_res %s is not supported: use even sizes from 1280x720 to 7680x4320, from 16:10 "
+        rt_log("Bananza resolution: output_res %s is not supported: use even sizes from 640x360 to 7680x4320, from 16:10 "
                "to 16:9, or wider than 16:9 with ultrawide = 1 (narrower than 16:10 is not supported; aspect = fit "
-               "letterboxes the picture); using stock 2880x1620", cfg_value("TOTK_OUTPUT_RES"));
+               "letterboxes the picture); using stock 2880x1620", cfg_value("DKB_OUTPUT_RES"));
         if (scene) rt_log("Bananza resolution: scene_res needs a valid output resolution and is not applied");
         return;
     }
@@ -252,6 +274,7 @@ void dkb_wide_init(void) {
     if (tall && tall_set >= 0) {
         rt_register_host((uint64_t)(uintptr_t)page + 0x270, vert_plus);
         rt_patch_switch(tall_set, 1);
+        tall_ui = 1;
     } else if (tall) {
         rt_log("Bananza resolution: this build has no Vert+ patch; a display taller than 16:9 keeps the vertical view "
                "and shows less at the sides");

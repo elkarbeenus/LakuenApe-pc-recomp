@@ -50,7 +50,7 @@ library cannot build Bananza. A Windows tool package supplies:
 ```
 <tools>/llvm/bin/clang.exe, llvm-ar.exe, llvm-windres.exe
 <tools>/runtime/deps/include/, lib/       Vulkan, VMA, SDL3, Opus, libvpx and zstd dependencies
-<tools>/bin/ninja.exe, SDL3.dll, libopus-0.dll
+<tools>/bin/ninja.exe, SDL3.dll, libusb-1.0.dll (optional), libopus-0.dll
 ```
 
 The package contains tools only, and may be kept separately from this checkout. No machine-specific path is built
@@ -69,7 +69,7 @@ the first missing file and names the path. It needs a folder of loose files, not
 without folders keeps the choice; giving the folders again without the option packs the copy and removes the key.
 
 The shader translator is reused when its `.id` matches the current translator sources. Pass `--translator
-<path>/totk_xlate.exe` to choose a prebuilt translator, keeping `totk_xlate.id` beside it. Otherwise the installer
+<path>/dkb_xlate.exe` to choose a prebuilt translator, keeping `dkb_xlate.id` beside it. Otherwise the installer
 builds it with `tools/build_xlate.py` in its owned temporary folder. That path needs the .NET 10 SDK and, on Windows,
 the Visual Studio C++ build tools and Windows SDK for NativeAOT. `--dotnet <portable-sdk>/dotnet.exe` selects a local
 SDK; the checkout's `toolchain/dotnet` and PATH are also checked. These settings affect child processes only.
@@ -120,7 +120,7 @@ The Bananza steps are:
    remove only owned staging/build directories. Logs remain in the temporary folder. The setup itself does not start
    the game; the window's finish screen has a Play button that does, once the folder checks out as finished.
 
-The portable output contains `dkb.exe`, its runtime DLLs, `totk_xlate.exe` and `.id`, `exefs/`, packed `romfs/`,
+The portable output contains `dkb.exe`, its runtime DLLs, `dkb_xlate.exe` and `.id`, `exefs/`, packed `romfs/`,
 `romfs-index.bin`, `dkb.ini`, `dkb-install.json`, the `shader-cache/` folder of step 6, and twelve
 `romfs-patches-<width>x<height>[-hud-edges]/` folders. An existing `totk.ini` is migrated to `dkb.ini`.
 Saves and further shader caches are created beside the executable when it runs. Source dumps stay untouched.
@@ -135,10 +135,28 @@ Cancellation stops the installer's child process tree, leaves completed steps re
 source files, saves or other user settings. Partial files are not recorded as completed steps.
 
 Resume with the same command, or `python -m installer --game bananza --dest "<install folder>"`. Recorded source and
-tool paths are reused, input contents are fingerprinted again, and intact completed steps are skipped. Keep the source
-folders available until setup completes. `--verify` also hashes kept output. Changed input, generator, required patch
-table, runtime, dependencies or translator identity invalidates the corresponding steps. `--temp` selects a workspace
-base; it is kept separate from the destination and sources. Re-running setup preserves `profile/`.
+tool paths are reused, input contents are fingerprinted again, and intact completed steps are skipped. If the recorded
+`.nup` or dump folders have moved or been removed, leave the source fields empty to reuse and verify the installed
+ExeFS and packed RomFS. A loose in-place RomFS still needs its original folder. `--verify` also hashes kept output.
+Changed input, generator, required patch table, runtime, dependencies or translator identity invalidates the
+corresponding steps. `--temp` selects a workspace base, separate from the destination and sources. Re-running setup
+preserves `profile/`.
+
+A finished Bananza install keeps its generated C and objects in the work folder so a later run does not lift or compile
+again. `python -m installer --dest "<install folder>" --clean` (add `--temp` if setup used it) deletes that folder, only
+when its owner file says it belongs to that destination, and prints its path and the freed size; it exits 1 when there
+is nothing to delete or the folder is not ours. The install folder is never touched. The finish screen shows the same
+folder and size with a Delete build files button.
+
+`python -m installer --dest "<install folder>" --uninstall` removes the whole install: the work folder and everything in the
+install folder except `profile/` (saves), `dkb.ini` and `mods/`, which stay. A command line cannot ask, so `--delete-saves` with it
+removes those too and the install folder itself. It refuses a folder without this setup's record and any link inside it,
+before deleting anything, and exits 1 while a setup runs. The finish screen has an Uninstall button that asks for
+confirmation, then asks separately whether to delete the saves (default No).
+
+To reinstall after keeping player files, choose the same destination and provide a `.nup` or dump folders for the same
+game version. Setup recognizes the record left by uninstall and reuses `profile/`, `dkb.ini` and `mods/`. For a folder
+left by an older uninstaller without that record, install in an empty folder and copy the player files there afterward.
 
 CLI exit codes and JSON events are the same as below. Lightweight checks, with no game files:
 
@@ -230,9 +248,9 @@ asks once. `--no-update-check` and `DKB_NO_UPDATE_CHECK=1` turn it off as well.
    left behind.
 6. It runs the setup on the recorded install folder (`--dest` only, as a resume). The step keys decide what runs
    again: a release that changes the runtime recompiles, one that changes the lifter relifts, one that changes nothing
-   game-derived skips the build. For 3.2.0 the generated code and objects in the shared `temp/` are reused. The dump
-   recorded at install is read again only when the data step must run again, so keep it where it was. Saves
-   (`profile/`) and the `dkb.ini` settings are kept, as on every setup run.
+   game-derived skips the build. For 3.2.0 the generated code and objects in the shared `temp/` are reused. If the
+   recorded dump is unavailable, setup verifies and reuses the installed ExeFS and packed RomFS. Saves (`profile/`)
+   and the `dkb.ini` settings are kept, as on every setup run.
 
 A failure in the tools part (steps 1 to 4) changes nothing that runs: the installed version and the game folder are
 as they were. A failure or cancel of the setup run in step 6 leaves what the setup's resume handles. Before a rerun
@@ -280,7 +298,7 @@ and with `DKB_LAUNCHER_LOG` set it shows no window: its messages go to that file
 older, downgrade, offline, API fallback, mismatching digests), the download (good, tampered, truncated, interrupted,
 too long, cancelled), the unpack (good, members leaving the folder, wrong version, damaged zip), the switch of versions
 (confirmed, failed, slow start), the launcher's replacement and the window's settings, all with an injected opener and
-no network. `python -m installer.gui --selftest --shots DIR` draws the home and update screens in both languages.
+no network. `python -m installer.gui --selftest --shots DIR` draws the home and update screens in every language.
 `tests/launcher_e2e.py` (`launcher-e2e` in `tools/test.py`, tier 1: Windows, MSYS2 clang, under a minute) runs
 against a fake release server on 127.0.0.1. It does the first install of a release A with a `-DDKB_LAUNCHER_TEST`
 launcher for real, with a stub in place of Python and a junk `winhttp.dll` and `bcrypt.dll` beside the launcher,
@@ -307,17 +325,17 @@ holds only the game; the installer and its tools stay outside it.
    - their `prod.keys`;
    - the game language and the install folder.
 3. Waits for the setup, one time. The window shows each step and its progress.
-4. Plays `totk.exe` from the install folder. The installer and the source NSP or XCI can be deleted.
+4. Plays `dkb.exe` from the install folder. The installer and the source NSP or XCI can be deleted.
 
 The install folder (`main.c` `portable_paths()` reads this layout; it stays portable):
 
 ```
 <install folder>/
-  totk.exe, SDL3.dll, libopus-0.dll, totk_xlate.exe
-  totk.ini                       language; the other keys as commented defaults (totk.ini.example)
+  dkb.exe, SDL3.dll, libusb-1.0.dll, libopus-0.dll, dkb_xlate.exe
+  dkb.ini                       language; the other keys as commented defaults (dkb.ini.example)
   exefs/, romfs/                 extracted from the player's files
   profile/                       saves
-  logs/                          totk.log of the last run, totk.1.log to totk.4.log of the runs before it
+  logs/                          dkb.log of the last run, dkb.1.log to dkb.4.log of the runs before it
   shader and pipeline caches     prepared by the setup; shader-cache/shader-cache.pack holds the translations
   totk-install.json              what built this folder: release version, input hashes, finished steps
 ```
@@ -325,7 +343,7 @@ The install folder (`main.c` `portable_paths()` reads this layout; it stays port
 ## Updating the port
 
 The player runs a newer installer on the same folder. It reads `totk-install.json`, keeps `romfs/`, `exefs/`,
-`profile/` and `totk.ini` after checking their hashes, rebuilds `totk.exe` and re-prepares the shaders. A newer
+`profile/` and `dkb.ini` after checking their hashes, rebuilds `dkb.exe` and re-prepares the shaders. A newer
 release that changes nothing game-derived skips the rebuild.
 
 Given an update file other than the recorded one (1.2.1, then 1.4.3), the installer extracts and builds again from it and
@@ -343,10 +361,10 @@ keeps `profile/`. Saves carry over both ways: 1.4.3 converts a 1.2.1 save on loa
    to the installer.
 4. **Compile** the generated C, `modules.c`, `romfs.c`, `patches.c` and `ov_zstd.c` (they bake the per-install layout, RomFS
    hashes and the game version's patch page) and link
-   them with the prebuilt runtime library into `totk.exe` (`build_game.py --runtime-lib`; about 3 min on 24 cores).
+   them with the prebuilt runtime library into `dkb.exe` (`build_game.py --runtime-lib`; about 3 min on 24 cores).
 5. **Prepare** the RomFS patches and the shaders (`tools/make_romfs_patches.py`, `tools/prepare_shaders.py`,
-   `totk.exe --prepare-shaders`) in the install folder, then fold the shader cache's loose files (four per shader, about
-   117,000) into `shader-cache/shader-cache.pack` (`tools/pack_shader_cache.py`). totk.exe reads the pack first and
+   `dkb.exe --prepare-shaders`) in the install folder, then fold the shader cache's loose files (four per shader, about
+   117,000) into `shader-cache/shader-cache.pack` (`tools/pack_shader_cache.py`). dkb.exe reads the pack first and
    writes the translations it makes in play as loose files; running the tool again with the game closed folds those in.
    The patches are written twice: `romfs-patches` and `romfs-patches-xbox` (`--xbox-prompts`, the A/B and X/Y prompts
    swapped for `pad_layout = xbox_prompts`).
@@ -374,9 +392,10 @@ python -m installer --base FILE --update FILE --keys FILE --lang CODE --dest DIR
   the merged RomFS (15.9 GiB) before it deletes them. The check computes the exact figure.
 - Window (`python -m installer.gui`, `installer/gui.py` draws, `installer/guilogic.py` decides): form, step list with
   progress, space line, collapsible log, Cancel (Ctrl+Break to the CLI's process group, then it waits for the exit),
-  finish screen with Open folder. English or Russian, chosen from the Windows display language, switchable in the
-  window; every sentence is an id in `installer/text/<en|ru>.json`. A folder with `totk-install.json` needs only the
-  folder. `--selftest [--shots DIR]` builds every screen in both languages and closes itself.
+  finish screen with Open folder. English, Russian or Chinese, chosen from the Windows display language (its primary
+  language id, so both Chinese ids select the Simplified catalog), switchable in the window; every sentence is an id
+  in `installer/text/<en|ru|zh>.json`. A folder with `totk-install.json` needs only the folder.
+  `--selftest [--shots DIR]` builds every screen in each language and closes itself.
   The look follows the in-game menu (bark browns, banana yellow, cream text, red and green accents) as a ttk theme on
   clam with a drawn banana-bunch header; no game art or fonts. Text colours keep at least 4.5:1 on their background.
 - `tests/installer_gui_test.py`: event model, form, catalogs, cancel, the self-closing window and one end-to-end run
@@ -394,22 +413,26 @@ installer/            the installer: steps, CLI, window, en/ru text catalog
 python/               Python 3.14.9 embeddable + numpy, lz4, cryptography, cffi, pycparser (+ tkinter for the window)
 recomp/, tools/       the lifter and the build, extraction and shader scripts the steps run (copied from the repo)
 llvm/                 llvm-mingw, x86_64-only subset (Apache-2.0 with LLVM exception; mingw-w64 parts permissive)
-runtime/              libtotkrt.a and the headers the generated code and modules.c/romfs.c/patches.c include
-bin/                  totk_xlate.exe, hactool.exe, SDL3.dll, libopus-0.dll, ninja.exe
+runtime/              libdkbrt.a and the headers the generated code and modules.c/romfs.c/patches.c include
+bin/                  dkb_xlate.exe, hactool.exe, SDL3.dll, libusb-1.0.dll, libopus-0.dll, ninja.exe
 data/                 shader_list.tsv (MacNativeGames, MIT)
 THIRD_PARTY_NOTICES.md
 LICENSE, LICENSE-MIT  the project's terms (GPL-3.0-or-later; MIT for the files that came from TotK Recomp)
-totk.ini.example, VERSION  the default ini; the release string (the repository's VERSION plus the commit)
+dkb.ini.example, VERSION  the default ini; the release string (the repository's VERSION plus the commit)
 ```
 
 `make_release.py --game dkb` makes the Bananza folder (`DKB-Setup-<version>-windows.zip` with `--zip`) from the
 same layout, with these differences: the launcher is `DKB-Setup.exe` (its two messages are the `dkb.launcher.*` ids);
-`runtime/` holds every runtime source instead of `libtotkrt.a`, because the installer compiles the whole runtime at
+`runtime/` holds every runtime source instead of `libdkbrt.a`, because the installer compiles the whole runtime at
 install time; `bin/` has no `hactool.exe` (Bananza reads plain ExeFS and RomFS folders or a `.nup`); `tools/` adds
 `build_xlate.py`, `dkb_pack_romfs.py`, `dkb_shader_census.py`, `extract_nup.py`, `vendor/ryujinx` and `xlate` (the translator is built
 at install); the lifted tree is `dkb100` instead of `v121`/`v143`.
 
-- SDL3 comes from the upstream release, not MSYS2: MSYS2's DLL imports the LGPL libiconv.
+- SDL3 is built from the upstream source release with the folder's llvm-mingw (`make_release.py` `build_sdl`, which
+  needs CMake), not taken from MSYS2 or the upstream Windows release: MSYS2's DLL imports the LGPL libiconv, and
+  neither has libusb, which SDL needs to start the Switch 2 controllers over USB (#496). The build loads
+  `libusb-1.0.dll` (MSYS2, LGPL-2.1, unmodified, beside it) at run time; `make_release.py` stops when the
+  configuration has no libusb or when either DLL imports anything but Windows' own DLLs.
 - Every bundled third-party piece gets a row in `THIRD_PARTY_NOTICES.md`.
 - The release contains nothing game-derived; `make_release.py` runs `tools/check_content.py` over the folder before it
   finishes.
@@ -422,7 +445,7 @@ self-contained image built with `--game dkb` (see above).
 ### Bananza Linux and macOS packages
 
 Preview. `DKB-Setup-<version>-linux-x86_64.tar.gz` and `DKB-Setup-<version>-macos-arm64.zip` are built by
-`tools/make_release_posix.py --platform linux|macos --zip` in `.github/workflows/dkb-release.yml`, next to the Windows
+`tools/make_release_posix.py --platform linux|macos --pack` in `.github/workflows/dkb-release.yml`, next to the Windows
 zip. They carry no binaries and no game data: the player already has the system packages, and the build runs on their
 machine. The folder holds `installer/`, `recomp/`, `tools/` (with the translator and its vendored sources), every
 `runtime/` source and header, `data/`, `licenses/`, `THIRD_PARTY_NOTICES.md`, `LICENSE*`, `VERSION` (version and commit, as
@@ -453,25 +476,26 @@ before Python starts; `./setup.sh --check` in a terminal names it.
 `tools/make_release_linux.py` builds the same setup for Linux and packs it as `TotK-Setup-x86_64.AppImage` (the static
 type-2 runtime: no libfuse2 needed on the host). The player makes it executable and starts it; on a Steam Deck, from
 Desktop Mode. Building the release also needs `make` and `pkg-config`. The bundled Tcl/Tk 9.0.4 is rebuilt with
-Xft against the sniper sysroot so Russian text uses system TrueType fonts. The setup builds the game into the folder they pick, as on Windows, and the game is `totk` there with
+Xft against the sniper sysroot so Russian text uses system TrueType fonts. The setup builds the game into the folder they pick, as on Windows, and the game is `dkb` there with
 `libSDL3.so.0` beside it. The folder inside the AppImage:
 
 The same script with `--game dkb` builds the Bananza folder (`DKB-Setup-x86_64.AppImage`): the same `python/`, `llvm/`
-and sysroot, no hactool, `runtime/libtotkrt.a` built from `generated/dkb100`, and the Bananza installer, which links that
-library instead of compiling `runtime/` from source. It needs a lifted game and .NET 10 at pack time and is built by
-hand, not in CI; the AppImage entry is `python/bin/python3 -m installer.gui` and `--check` and `--prove` apply as above.
+and sysroot, no hactool, `runtime/libdkbrt.a` built from `generated/dkb100`, and the Bananza installer, which links that
+library instead of compiling `runtime/` from source. It needs a lifted game (or `--stub`, which builds the library
+against `tools/ci/stub/dkb100`) and .NET 10 at pack time. The release workflow (`.github/workflows/dkb-release.yml`)
+builds it with `--stub` and publishes only the AppImage (`--tarball` still packs the folder as a `.tar.gz`, but the release no longer uploads it); the AppImage entry is `python/bin/python3 -m installer.gui` and `--check` and `--prove` apply as above.
 
 ```
 AppRun                starts python/bin/python3 -m installer.gui (no bytecode written into the read-only mount)
 totk-setup.desktop, totk-setup.png
-installer/, recomp/, tools/, data/, licenses/, THIRD_PARTY_NOTICES.md, totk.ini.example, VERSION   as on Windows
+installer/, recomp/, tools/, data/, licenses/, THIRD_PARTY_NOTICES.md, dkb.ini.example, VERSION   as on Windows
 python/               python-build-standalone 3.14 (with tkinter) + the installer's packages; a .pth puts the folder,
                       tools/ and recomp/ on sys.path
 llvm/                 LLVM 23 (clang, lld, llvm-ar) and llvm/sysroot: the files of the Steam Runtime 3 "sniper" SDK the
                       game's compile and link read (about 130 files)
-runtime/              libtotkrt.a, headers, the install-side sources, totk.png; deps/ with the Vulkan headers, VMA and a
+runtime/              libdkbrt.a, headers, the install-side sources, totk.png; deps/ with the Vulkan headers, VMA and a
                       static zstd
-bin/                  totk_xlate, hactool, ninja, libSDL3.so.0
+bin/                  dkb_xlate, hactool, ninja, libSDL3.so.0
 ```
 
 - What we compile is built against the sniper sysroot (glibc 2.31): the game, hostcheck, hactool and the translator
@@ -480,9 +504,11 @@ bin/                  totk_xlate, hactool, ninja, libSDL3.so.0
   SteamOS 3): the official LLVM binaries and the `cryptography` wheel are built against it. `make_release_linux.py`
   checks every ELF file in the folder against that floor (`check_glibc`), and the setup's check step stops with one
   message on an older system.
-- The setup's temp folder is `.setup-temp` inside the install folder (`--temp` changes it): the AppImage is mounted
+- The setup's temp folder (`--temp` changes it) is `.setup-temp` inside the install folder for TotK. For Bananza it is
+  `.dkb-setup` inside the install folder (AppImage, #402; a `--temp` inside the install folder is still refused), or
+  `build/install-temp` in a source package. The AppImage is mounted
   read-only, and a Steam Deck's `/home` is often too full for the generated C while the game goes to the SD card.
-- The game keeps Mesa's shader cache in `mesa-cache` beside `totk` unless `MESA_SHADER_CACHE_DIR` is set, for the
+- The game keeps Mesa's shader cache in `mesa-cache` beside `dkb` unless `MESA_SHADER_CACHE_DIR` is set, for the
   same reason: RADV fills its default folder in `~/.cache` up to 1 GB. The game raises that cap to 10 GiB
   (`MESA_SHADER_CACHE_MAX_SIZE`, and `__GL_SHADER_DISK_CACHE_SIZE` for NVIDIA's driver) unless the variable is already
   set, so that the stage libraries the setup warmed are not evicted.
@@ -501,7 +527,7 @@ bin/                  totk_xlate, hactool, ninja, libSDL3.so.0
   ...`), which prints one JSON progress event per line. Tests and CI use the CLI.
 - Paths may hold any Unicode characters (a Cyrillic user name puts the temp and install folders under it). Every exe
   the setup runs or builds reads its arguments and paths as UTF-8 through an `activeCodePage` manifest: hactool
-  (our patch, [building.md](building.md)), totk.exe (`runtime/totk.rc`), ninja (upstream). The Python steps write
+  (our patch, [building.md](building.md)), dkb.exe (`runtime/dkb.rc`), ninja (upstream). The Python steps write
   their files and logs as UTF-8, and `build_game.py` quotes paths with spaces on its Ninja command lines.
 - A game file whose data fails its hash checks or ends early stops the setup with `check.input_damaged`, which names
   the file and asks to copy it again (`extract.DamagedFile`). A failed merge checks the base Program NCA alone to tell

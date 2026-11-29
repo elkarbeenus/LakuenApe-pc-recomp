@@ -10,7 +10,7 @@
 # x8 is dead here: 1ead28 calls 1eaf30, whose first instruction writes w8 before
 # reading it. Keep the controller's present interval at +0x40 and its original
 # load at 1ead2c; nvn_api_obj.c present_period uses the host cap with realtime on.
-set realtime TOTK_REALTIME 0
+set realtime DKB_REALTIME 0
 site realtime main 204a54 aa1303e0 @page:x8 b9400d01 b9005281 b9005681 aa1303e0  # 1.0.0 1ead24
 
 # Clock producers divide 60 by the controller's integer FPS. Read the precise
@@ -43,6 +43,13 @@ site realtime main 13fad88 1e2e100c 94505536  # fmov s12, #1.0, the loop bound  
 site realtime main 13fad9c 2f00e40b d503201f  # movi d11, #0 on the path that skips the loop
 site realtime main 13fada0 2f00e40a d503201f  # movi d10, #0
 site realtime main 13fada4 2f00e409 d503201f  # movi d9, #0
+
+# The stick-spin detector (main+2409d0) pushes angular velocity (s8) into a 90-entry ring ceil(dt) times per frame,
+# loading dt from [x0] into s0 at main+240b2c. Above 60 fps (0 < dt < 1), polling faster than a gamepad's HID report
+# rate inserts repeated zero-delta pushes that break the 15-entry streak or dilute the average.
+# runtime/frame_rate.c spin_step (patch page +0x280) accumulates sub-60 Hz steps per detector instance (x19) and emits
+# one normalized 60 Hz sample each time accumulated dt reaches 1.0, returning s0 = 0.0 on intermediate frames.
+site realtime main 240b2c bd400000 94973dd5  # ldr s0, [x0] in stick spin ring update  [3.2.0 only]
 
 # Optional Bananza virtual display and camera aspect. Values are supplied by
 # runtime/dkb_wide.c at page +0x100 (width), +0x104 (height), +0x108 (aspect),
@@ -97,7 +104,7 @@ set dkbtall DKB_TALL 0
 site dkbtall main 45e244 1e21080a 1e21080a 948ec80b  # fmul s10, s0, s1 in the camera projection reset  [1.0.0 51ed5c]
 site dkbtall main 4db8b0 1e21080a 1e21080a 948cd270  # fmul s10, s0, s1 in the camera projection update  [1.0.0 44eac0]
 
-set mousecamera TOTK_MOUSE_CAMERA 0
+set mousecamera DKB_MOUSE_CAMERA 0
 
 # CameraPoserFollowLimit's manual yaw update and CameraAngleVerticalCtrl::exeUserCtrl.
 # Keep each original instruction, then call the host adapter in runtime/dkb_camera.c. The five
@@ -171,13 +178,14 @@ guard flctguard main 86d870 86d880 ptr x8 bd000500
 
 # Parallel pool-entry loop main+0x429480 (1.0.0 main+0x410680, the same code shifted by 0x18e00; the words differ
 # only in adrp, page offsets and bl targets): the stale layer record and cell guards of patches-dkb100.txt
-# (issue 126), placed by hand. The same faults at 429bf0 and 42956c closed the game with code 71 in issue 218.
+# (issue 126), placed by hand. The same faults at 429bf0 and 42956c closed the game with code 71 in issue 218; 429594
+# checks the element it loads (x10 + x21 * 8), as the array base passed while the element was unmapped (#443).
 # Opt-out: DKB_FIX_POOL_GUARD=0.
 set poolguard DKB_FIX_POOL_GUARD 1
 guard poolguard main 429bf0 429b4c ptr x9 f9401927 st32 x29 -2c ffffffff
 guard poolguard main 42955c 429b4c vcall x9 b940028a
 guard poolguard main 429ce0 42a44c ptr x20 aa1403e0
-guard poolguard main 429594 429c54 ptr x10 f875794a
+guard poolguard main 429594 429c54 load x10 f875794a
 # #218 crash 2, f_700011a7e0 (1.0.0 f_7000108020, -0x127c0): an empty node free list gives a null node at 11acd0;
 # the guard continues the id loop at 11ac28.
 guard poolguard main 11acd0 11ac28 ptr x8 f9400909
@@ -199,6 +207,11 @@ guard poolguard main 1887df0 1887e4c ptr x0 97afb1e1
 set recguard DKB_FIX_RECORD_GUARD 1
 guard recguard main a55a84 a58388 ptr x10 3dc00140
 guard recguard main a55a9c a58388 ptr x11 3dc00160
+
+# #428: the list walk of f_7000377064 (1.0.0 f_70003bf7d0, +0x4876c): stop at the list's 256 entries; see
+# patches-dkb100.txt. Opt-out: DKB_FIX_LIST_CAP=0.
+set listcap DKB_FIX_LIST_CAP 1
+site listcap main 37712c b9400a68 b9400a68 51040109 0a897d29 11040128
 
 # #214 fontk (1.0.0 sites in brackets): the text raster at 2x, as in patches-dkb100.txt, which explains the method.
 # Placed by hand: the cache class gained a second glyph engine at +0x1ed0 in 3.2.0, so the fill, the width query and

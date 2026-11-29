@@ -9,7 +9,8 @@ Needs:
 - An NVIDIA RTX GPU on Windows, with a driver recent enough for DLSS. The driver installs the NGX core
   (`_nvngx.dll`); the runtime finds it through the driver's registry keys.
 - `nvngx_dlss.dll`, the DLSS model, next to `dkb.exe`. DKB Recomp does not ship it. Take it from a game or from
-  NVIDIA's DLSS SDK release (310.5 or later for preset M, which `dlss_preset = m` asks for).
+  NVIDIA's DLSS SDK release (310.5 or later for preset M, which `dlss_preset = m` asks for). The Bananza setup can fetch it
+  from NVIDIA after you accept NVIDIA's license (see below); DKB Recomp itself does not ship it.
 
 ## Turning it on
 
@@ -103,6 +104,17 @@ for a forward depth). A frame without a scene at the input size, or an unsupport
 upscaler; `dkb.log` gets `fsr3:` lines (the passes ready, the sizes, a summary every 1800 frames, and
 `fsr3: N frames, T temporal, R resets` at exit). RCAS is not used. The temporal inputs do not depend on NGX, so `fsr3` also builds and runs off Windows; only DLSS is Windows-only.
 
+## Fetching `nvngx_dlss.dll` and `nvngx_dlssg.dll` with the setup
+
+Tick "Download NVIDIA DLSS from NVIDIA" in the Bananza setup window (or run `python -m installer ... --dlss accept`; NVIDIA RTX only,
+the setup does not check for the GPU). The window first shows NVIDIA's license (`LICENSE.txt` of the pinned release of
+<https://github.com/NVIDIA/DLSS>, fetched from there) and fetches nothing unless you accept it. The step (`installer/dlss.py`,
+`dkb_dlss`) then downloads `lib/Windows_x86_64/rel/nvngx_dlss.dll` and `lib/Windows_x86_64/rel/nvngx_dlssg.dll` (DLSS Frame
+Generation's, [dkb-framegen.md](dkb-framegen.md)) at the tag, checks each against its pinned size and SHA-256, and puts them next to
+`dkb.exe` with the license (`NVIDIA-DLSS-license.txt`). A later setup keeps them; `--dlss off` (untick) stops fetching them and leaves
+the files. A failed download only warns.
+Windows only, as DLSS here.
+
 ## FSR 4 (`upscaler = fsr4`, issue #270)
 
 `upscaler = fsr4` (read each frame) is the same replacement with AMD's FSR 4 upscaler (4.x, the newest the library lists), `runtime/vk_fsr4.c`. It
@@ -122,11 +134,13 @@ needs AMD's library, which this project does not ship:
   user's choice either way.
 - Linux: AMD publishes no Linux library; a Vulkan FSR 4 build that exports the same entry points (`ffxCreateContext`,
   `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`), such as fsr4-vk, is named `amd_fidelityfx_upscaler_vk.so` and put in
-  one folder. Set `upscaler = fsr4` in `totk.ini` before the start: such a library records with descriptor buffers, so the
+  one folder. Set `upscaler = fsr4` in `dkb.ini` before the start: such a library records with descriptor buffers, so the
   device enables `VK_EXT_descriptor_buffer` (only when the GPU has it, and only for this setting with the library found).
   Without the extension the library refuses its context and `dkb.log` says so.
+  The device also enables `VK_KHR_compute_shader_derivatives` with `computeDerivativeGroupLinear` when both are
+  supported. The fsr4-vk 4.1.1 INT8 and Auto providers fall back to FSR 3.1 if this feature was left disabled.
 
-The folder is the one `fsr_dir` names (in `totk.ini`), and when the library is not there the folder of the program (`dkb.exe`
+The folder is the one `fsr_dir` names (in `dkb.ini`), and when the library is not there the folder of the program (`dkb.exe`
 or `dkb`). `dkb.log` has `fsr4: loaded <path>` for the file that was taken.
 
 The inputs are the same as the other temporal upscalers' (`vk_temporal_inputs`), but the library cannot take them as the game
@@ -174,4 +188,4 @@ drawn at the output size): making it again at each area's first frame would stal
 the replay thread would race, and it is not covered by this.
 
 To check it, set `upscaler = fsr3`, play a few seconds, then choose `fsr` (or the game's own upscaler) in the menu or with
-`TOTK_MENU_TEST_SET`: about two seconds later the `fsr3: not used ...` line and the `temporal: ...` one follow.
+`DKB_MENU_TEST_SET`: about two seconds later the `fsr3: not used ...` line and the `temporal: ...` one follow.

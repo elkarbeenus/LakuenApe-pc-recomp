@@ -3,6 +3,8 @@
 #include <windows.h>
 
 void vk_texture_new_submit(void) {}
+int rt_knob(const char *name, const char *def) { (void)name; return def && !strcmp(def, "1"); }
+int rt_ab(void) { return 1; }
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -62,7 +64,7 @@ void perf_count(int kind) { (void)kind; }
 uint64_t perf_begin(void) { return 0; }
 void perf_replay(uint64_t start) { (void)start; }
 void perf_replay_totals(uint64_t d, uint64_t t, uint64_t c) { (void)d; (void)t; (void)c; }
-// perf.c's replay parts (TOTK_TRACE=perf), off in the fixture
+// perf.c's replay parts (DKB_TRACE=perf), off in the fixture
 int perf_ph_replay_begin(void) { return 0; }
 void perf_ph_replay_end(int prev) { (void)prev; }
 uint64_t perf_ph_begin(void) { return 0; }
@@ -83,7 +85,7 @@ void vk_spec_event(void) {}
 // the nonwaiting branch; reaching any of these new dependencies is a fixture failure, not a simulated success.
 void perf_end(int kind, uint64_t start) { (void)kind; (void)start; check(0, "retirement never times a prefix wait"); }
 void perf_gpu_wait(uint64_t start) { (void)start; check(0, "retirement never waits for a prefix"); }
-int cfg_bool(const char *key) { check(!strcmp(key, "TOTK_TEX_ALIAS"), "default texture alias setting"); return 1; }
+int cfg_bool(const char *key) { check(!strcmp(key, "DKB_TEX_ALIAS"), "default texture alias setting"); return 1; }
 VkCtx *vk_ctx(void) { return &context; }
 // Upload batch timing (vk_memory.c, inserted with the memory types): the synthetic device has no queue family with timestamps
 // and no query pool, so uploads stay untimed.
@@ -119,6 +121,16 @@ static nvn_hmap view_of = {.klen = sizeof(ViewKey)}, views_by_image = {.klen = 8
 static Tex *rel_head, *rel_tail;
 static int nreleased, tex_alias = -1;
 static uint64_t n_alias_copied, n_alias_upload, n_alias_uninit;
+static uint64_t n_hold_new, n_hold_back, n_hold_desc;
+static uint64_t n_takeback, n_tb_not_target, n_tb_desc, n_tb_upload;
+static int takeback_mode = -1;
+static int takeback_logged;
+static _Thread_local int target_lookup;
+static uint64_t tex_tb_seq;
+static _Thread_local uint64_t view_upto;
+#define AGEN_N 4096
+static uint64_t agen_tb[AGEN_N];
+static uint32_t agen_idx(uint64_t addr) { return (uint32_t)(addr * 0x9E3779B97F4A7C15ull >> 52); }
 static tex_t texture_b;
 static TexSlot slot_a;
 
@@ -127,12 +139,14 @@ typedef struct { int unused; } PoolRec;
 static struct { int n; struct { PoolRec *buf; } *e; } pool_index;
 static PlatMutex pool_lock, shadow_lock, gen_lock;
 static VmaPool stg_pool;
-static int stg_pool_tried, nm, npend, nwbl, nstouch, nspend, nsblocked, spend_dirty, s_live_n, nretiring, nphys;
+static int stg_pool_tried, nm, npend, nwbl, nstouch, nspend, nsblocked, spend_dirty, spend_merged, s_live_n, nretiring, nphys;
 static uint64_t s_live_bytes;
 static PoolRec **retiring;
 static uint32_t pool_gen;
 #define GEN_CHUNKS 2
 static void *gen_chunk[GEN_CHUNKS];
+static void *cpu_written_chunk[GEN_CHUNKS];
+void mem_decommit_hook(void (*fn)(uint64_t a, uint64_t n)) { (void)fn; }
 static void destroy_rec(VkCtx *c, PoolRec *r) { (void)c; (void)r; check(0, "fixture has no pool records"); }
 
 void plat_mutex_lock(PlatMutex *m) {
@@ -194,7 +208,7 @@ static VkResult synthetic_device_idle(VkDevice d) {
 }
 void vk_texture_shutdown(void) { check(scenario == SHUTDOWN, "shutdown uses an empty synthetic texture cache"); }
 
-// vk_memory.c's compute copy of small write-back ranges (TOTK_SPARSE_MIRROR_COPY): never made in this fixture, so
+// vk_memory.c's compute copy of small write-back ranges (DKB_SPARSE_MIRROR_COPY): never made in this fixture, so
 // vk_mem_shutdown finds nothing to destroy.
 static struct { VkPipeline pipeline; VkPipelineLayout layout; VkDescriptorSetLayout set; } sparse_copy;
 static void synthetic_destroy_pipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { (void)d; (void)p; (void)a; check(0, "no sparse copy pipeline"); }
@@ -208,7 +222,7 @@ static void staged_shutdown(VkCtx *c) { (void)c; }   // vk_memory.c: no staged m
 static uint64_t staged_min;
 static int staged_fault;
 static void staged_own_shutdown(VkCtx *c) { (void)c; }
-static volatile uint64_t inject_lost;   // vk_memory.c batch_status: TOTK_STAGED_INJECT=fence is off here
+static volatile uint64_t inject_lost;   // vk_memory.c batch_status: DKB_STAGED_INJECT=fence is off here
 typedef struct WbLocal { void *a; int n, cap; void *k; int nk, ck; void *s; int ns, cs; struct WbLocal *next; } WbLocal;
 static WbLocal *wb_locals;
 #define cmd_pool memory_cmd_pool
@@ -262,7 +276,7 @@ static VkResult synthetic_begin(VkCommandBuffer cb, const VkCommandBufferBeginIn
     in_recording = 1; return VK_SUCCESS;
 }
 static VkResult synthetic_end(VkCommandBuffer cb) { check(cb && in_recording, "synthetic command recording ends"); in_recording = 0; return VK_SUCCESS; }
-// vk_sync.c part_begin with TOTK_REC_BEGIN=0, the default: the submitting thread begins the part, writes the submit
+// vk_sync.c part_begin with DKB_REC_BEGIN=0, the default: the submitting thread begins the part, writes the submit
 // crumb and the start timestamp, then hands the part to the recorder, the same calls the split made before it existed.
 static void part_begin(VkCommandBuffer cb, uint64_t fence) {
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -347,6 +361,9 @@ int main(int argc, char **argv) {
         gpu = 2; driver_pending = 0; vk_mem_collect(); vk_mem_collect();
         check(image_dead == (scenario != EMPTY) && view_dead == (scenario != EMPTY) && ndead == 0 && !premature && !waits, "exactly-once retirement after the current fence");
     }
-    check(cap_inflight == 1 && (!rel_head || scenario == SHUTDOWN) && n_alias_copied == 0 && n_alias_upload == 0 && n_alias_uninit == 0, "isolated metadata adapters");
+    check(cap_inflight == 1 && (!rel_head || scenario == SHUTDOWN) && n_alias_copied == 0 && n_alias_upload == 0 &&
+          n_alias_uninit == 0 && n_hold_new == 0 && n_hold_back == 0 && n_hold_desc == 0 && n_takeback == 0 &&
+          n_tb_not_target == 0 && n_tb_desc == 0 && n_tb_upload == 0 && tex_tb_seq == 0 && agen_tb[0] == 0,
+          "isolated metadata adapters");
     printf("PASS %s: actual submit/split/retirement code; synthetic driver; no Vulkan library linked\n", names[scenario]); return 0;
 }

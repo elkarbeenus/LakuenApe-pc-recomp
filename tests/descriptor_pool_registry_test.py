@@ -46,7 +46,7 @@ PRELUDE = r'''
 #define CHK_N 4096
 unsigned rt_trace;
 const char rt_game_target[] = "dkb458752";
-// Every TOTK_* switch reads as off, its default.
+// Every DKB_* switch reads as off, its default.
 int rt_knob(const char *name, const char *def) { (void)name; (void)def; return 0; }
 int rt_ab(void) { return 0; }
 GfxStats gfx_counters;
@@ -64,7 +64,8 @@ int plat_mutex_trylock(PlatMutex *m) { if (m->p) return 0; m->p = (void *)1; ret
 int plat_mutex_trylock_shared(PlatMutex *m) { return plat_mutex_trylock(m); }
 uint64_t kern_now_ns(void) { return 0; }
 void perf_lock_wait(int lock, uint64_t ns) { (void)lock; (void)ns; }
-const char *cfg_get(const char *key) { (void)key; return NULL; }   // TOTK_LOCK_HOLDS: off
+const char *cfg_get(const char *key) { (void)key; return NULL; }   // DKB_LOCK_HOLDS: off
+int cfg_bool(const char *key) { (void)key; return 0; }   // DKB_TEX_FRAME_EPOCH: off
 void plat_cond_broadcast(PlatCond *c) { (void)c; }
 void plat_cond_wait(PlatCond *c, PlatMutex *m) { (void)c; (void)m; rt_fatal("unexpected fixture wait\n"); }
 '''
@@ -264,9 +265,9 @@ def source():
     for text, names in ((tex, ('static PlatRMutex tex_lock', 'static PlatOnce tex_once', 'static nvn_hmap by_key',
             'static nvn_hmap by_addr', 'static nvn_hmap descriptors', 'enum { DESC_BUCKET_SHIFT',
             'static nvn_hmap desc_buckets', 'static uint32_t slots_gen',
-            'static uint32_t samp_gen', 'static uint32_t reg_serial', 'static uint32_t agen[AGEN_N]', 'static uint32_t rgen[RGEN_N]', 'static uint64_t chk[CHK_N]',
+            'static uint32_t samp_gen', 'static uint32_t reg_serial', 'static uint32_t agen[AGEN_N]', 'static uint64_t agen_tb[AGEN_N]', 'static _Thread_local uint64_t view_upto', 'static uint32_t rgen[RGEN_N]', 'static uint64_t chk[CHK_N]',
             'static uint32_t submit_epoch', 'static volatile int32_t tex_ready', 'static int tex_frozen')),
-            (memory, ('static PlatMutex pool_lock', 'static pidx pool_index')),
+            (memory, ('static PlatMutex pool_lock', 'static pidx pool_index', 'static uint64_t pool_gen', 'static int mem_fast_mode')),
             (common, ('static PlatMutex once_lock', 'static PlatCond once_done'))):
         parts += [statement(text, name) for name in names]
     parts += [r'''
@@ -281,9 +282,10 @@ void plat_yield(void) {}   // lock_unfrozen: no pass end is held back here, so n
             (core, ('void nvn_called(',)),
             (tex, ('static void tex_init(', 'static void hold_note(', 'static void lock_at(', 'static void unlock(', 'static void lock_unfrozen(',
                 'static void log_limited(',
-                'static uint32_t agen_idx(', 'static void make_key(', 'static int same_but_swizzle(',
+                'static uint32_t agen_idx(', 'static inline int tex_is_released(', 'static inline int tb_bucket_stale(',
+                'static void make_key(', 'static int same_but_swizzle(',
                 'static uint32_t rgen_idx(', 'static void rgen_bump(', 'static uint32_t chk_idx(')),
-            (memory, ('static void pool_lock_shared(', 'int vk_mem_descriptor_key(',)),
+            (memory, ('static void pool_lock_shared(', 'static inline int mem_fast_on(', 'int vk_mem_descriptor_key(',)),
             (tex, ('static uint64_t desc_bucket_id(', 'static void desc_bucket_add(', 'static void desc_bucket_del(',
                 'static int descriptor_key(', 'static DescSlot *descriptor_slot(', 'static void descriptor_registered(',
                 'void vk_texture_register(', 'static Tex *slot_resolve(', 'uint64_t vk_texture_slot_token(', 'uint64_t vk_texture_slot_token_stamped(',

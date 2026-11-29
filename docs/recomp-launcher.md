@@ -2,7 +2,9 @@
 
 RecompLauncher is a third-party launcher (elripalda/RecompLauncher) that lists recompiled games, downloads their
 releases and runs them. It lists DKB Recomp since [#213](https://github.com/Lucas-blip-png/dkb-pc-recomp/pull/213).
-It supports the Linux and macOS packages. The Windows installer is separate ([installer.md](installer.md)), and so is
+Every package uses the profile in `tools/release/recomplauncher.json`. Players can set HDR output, the performance
+overlay and the direct mouse camera in the launcher. These settings use the installed game's `game/dkb.ini`.
+The Windows installer is separate ([installer.md](installer.md)), and so is
 the project's own Windows launcher, `DKB-Launcher.exe`, which installs and updates the tools from GitHub releases
 ([installer.md](installer.md), "Launcher and updates").
 
@@ -12,9 +14,10 @@ The package carries `recomplauncher.json` (source: `tools/release/recomplauncher
 
 1. Asks for your own copy of the game: a `.nup` file, or a folder with `exefs/` and `romfs/`. Base 1.0.0 and update
    3.2.0 are both accepted.
-2. Runs the prepare step, `setup.sh --prepare --source <copy> --dest <package folder>/game` (`setup.command` on
-   macOS). The step builds the game on your computer and takes a while. The profile allows 4 hours.
-3. Starts `play.sh`, which runs `game/dkb` from the `game/` folder. If the game is not built yet, it says so and exits.
+2. Runs the prepare step with `--prepare --source <copy> --dest <package folder>/game` using `DKB-Setup.exe` on
+   Windows, `setup.sh` on Linux or `setup.command` on macOS. The profile allows 4 hours for the build.
+3. Starts the installed game. The Windows and bundled Linux installers take `--play <package folder>/game`.
+   The Linux and macOS source packages start `play.sh`.
 4. Backs up `game/profile` (the saves).
 
 `--source PATH` stands for `--nup` (a file) or `--exefs` and `--romfs` (a folder). `--prepare` prints
@@ -33,6 +36,26 @@ terminal inside the package folder: it names what is missing and the command tha
   copy it before you start the game again.
 - The setup logs: the installer writes one file per step under `logs/` in its temp folder, which is
   `build/install-temp` in the package folder.
+
+## For launcher authors
+
+What another frontend can rely on, on every platform (#402):
+
+- **Setup.** `python -m installer` (`setup.sh` on Linux, `setup.command` on macOS, `DKB-Setup.exe` on Windows and the
+  AppImage on Linux, which open the setup window but hand the command line to the setup when it holds `--dest`,
+  `--source`, `--prepare` or another setup-only option) takes `--source PATH` or `--nup`/`--exefs`/`--romfs`, and `--dest DIR`. With `--prepare` it
+  prints `progress <0..1> <text>` lines; without, JSON events. Exit codes: 0 done, 1 failed, 2 bad command line,
+  3 cancelled. Running it again on the same `--dest` resumes or updates the install. `--dest DIR --clean` deletes the
+  kept build files (generated C, objects, logs) of that install and prints the freed size. `--dest DIR --uninstall` removes the install and its build files but keeps `profile/`, `dkb.ini` and `mods/` (`--delete-saves` removes those too). `--help` lists every option.
+- **Play.** `DKB-Setup.exe --play [DIR]` (or the AppImage) starts the finished game in `DIR`, by default the install
+  folder the launcher remembers, with no window, waits for it and returns its exit code; 1 when there is no finished
+  install there.
+- **Game.** Start `dkb` (`dkb.exe` on Windows) from its own folder. `--set KEY=VALUE`, repeatable, gives a `dkb.ini`
+  key (or a full `DKB_` variable name) a value for that run only, without changing `dkb.ini`; an unknown key
+  exits with code 2. `--version` prints the port version and the game update; `--help` lists the options.
+- **Portable.** Saves (`profile/`), `dkb.ini`, logs (`logs/dkb.log`) and shader caches live beside the executable,
+  so the install folder can be moved, copied or deleted as a whole ([installer.md](installer.md), the install folder
+  layout).
 
 ## Reporting a bug
 

@@ -35,7 +35,7 @@ static void state_reset(VkExec *ex) { memset(ex,0,sizeof *ex); }
 void vk_dump_init(void) {}
 void vk_exec_pass_end(VkExec *ex) { ex->in_pass=0; }
 static void par_flush(VkExec *ex) { (void)ex; }
-// No pass end is held back (TOTK_PAR_DEFER off): nothing to settle, and no slice contexts wait for their merge.
+// No pass end is held back (DKB_PAR_DEFER off): nothing to settle, and no slice contexts wait for their merge.
 static void par_settle_all(VkExec *ex) { (void)ex; }
 static int par_no_defer __attribute__((unused)), par_unmerged, par_nworkers;
 void vk_exec_draw_slices_end(int n) { (void)n; }
@@ -46,10 +46,13 @@ static int par_collecting(void) { return 0; }
 static uint64_t par_end_op[OP_COUNT_ + 1];
 void vk_exec_barrier(VkExec *ex) { ex->recorded++; }
 void vk_mem_mirror_begin(void) {}
+uint32_t vk_mem_wb_tag(uint32_t tag) { return tag; }
 int vk_mem_mirror_end(VkCommandBuffer cb,uint64_t f) { (void)cb;(void)f;return 0; }
 void vk_usnap_begin(const uint64_t *h,int n,uint64_t f) { (void)h;(void)n;(void)f; }
 void vk_usnap_end(uint64_t f) { (void)f; }
-uint64_t perf_ph_begin_cpu(void) { return 0; }   // perf.c's replay parts (TOTK_TRACE=perf), off here
+void vk_usnap_cpu_reads(int on) { (void)on; }
+int vk_exec_draw_merge_on(void) { return 0; }
+uint64_t perf_ph_begin_cpu(void) { return 0; }   // perf.c's replay parts (DKB_TRACE=perf), off here
 void perf_ph_end(int part, uint64_t t0) { (void)part; (void)t0; }
 static void free_views(void *p) { (void)p;abort(); }
 uint64_t kern_now_ns(void) { return now_ns; }
@@ -80,6 +83,10 @@ int gfx_replay_async(void) { return async_mode; }
 uint64_t nvn_submit_count(void) { return lod_entered; }
 void vk_sync_start(void) {}
 void vk_present_drain(void) {}
+// The write-backs submit_sync starts around a submission (reads of GPU-written storage): none in this fixture.
+void vk_texture_wb_poll(void) {}
+void vk_texture_copy_ahead(uint64_t f) { (void)f; }
+static void nowait_flush(void) {}
 void vk_texture_new_submit(void) {}
 void vk_mem_count(int cls,int use,uint64_t size) { (void)cls;(void)use;(void)size; }
 int vk_mem_resolve(uint64_t addr,uint64_t size,VkMemSpan *m) { memset(m,0,sizeof *m);return addr && size==sizeof(NVNcounterData); }

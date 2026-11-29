@@ -369,7 +369,7 @@ class LauncherBuildTest(unittest.TestCase):
     def test_totk_setup_has_no_download_code(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         import make_release
-        exe = self.build(*make_release.launcher_sources('totk'), name='totk.exe', game='totk').upper()
+        exe = self.build(*make_release.launcher_sources('totk'), name='dkb.exe', game='totk').upper()
         self.assertNotIn(b'WINHTTP.DLL', exe)
         self.assertNotIn(b'BCRYPT.DLL', exe)
         self.assertNotIn('dkb-release.txt'.upper().encode('utf-16-le'), exe)
@@ -978,7 +978,7 @@ class ReleaseToolTest(unittest.TestCase):
         self.m.launcher_header(out, 'dkb')
         text = out.read_text(encoding='ascii')
         for key in self.m.LAUNCHER_TEXT:
-            for lang in ('EN', 'RU'):
+            for lang in ('EN', 'RU', 'ZH'):
                 self.assertIn(f'#define LAUNCHER_{key.upper()}_{lang} L"', text)
         self.assertIn(f'#define LAUNCHER_REPO L"{update.REPO}"', text)
         self.assertNotIn('\\u000a', text)   # C allows no universal character name for a newline

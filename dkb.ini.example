@@ -1,6 +1,6 @@
-# totk.ini: settings for totk.exe. Copy this file to totk.ini next to totk.exe and remove the '#' of a line to change it.
-# Each line shows the default; on a Steam Deck the device profile ([display]) changes a few of them. A TOTK_*
-# environment variable of the same name (TOTK_FPS_LIMIT for fps_limit) overrides the file. Keys are case-insensitive;
+# dkb.ini: settings for dkb.exe. Copy this file to dkb.ini next to dkb.exe and remove the '#' of a line to change it.
+# Each line shows the default; on a Steam Deck the device profile ([display]) changes a few of them. A DKB_*
+# environment variable of the same name (DKB_FPS_LIMIT for fps_limit) overrides the file. Keys are case-insensitive;
 # '#' and ';' start a comment; [sections] only group lines.
 
 [frame rate]
@@ -65,6 +65,10 @@
 # imported into Vulkan), mirror (pools used as buffers get a copy in video memory) or verify (mirror plus a check of
 # every copy; slow).
 # memory = auto
+# A ceiling on the video memory all mirrors take together, so that they leave room for textures on a small card:
+# unset (the default) none, auto (a quarter of the card and at most 3 GiB; an eighth on a card of 4.5 GiB or less) or a
+# number of MiB. A pool refused a mirror is read by the GPU from host memory. Read at start.
+# mirror_budget = auto
 # Linux: copy a shader's storage write back to the game's memory only when the game's code touches it (0 or 1;
 # default 0).
 # wb_lazy = 0
@@ -104,6 +108,23 @@
 # split_draws = 64
 # split_us = 1000
 
+# Low-spec options, all off by default (from evolis-game's low-spec fork; docs/dkb-lowend.md, "Low-spec options").
+# Render each shadow map one frame in N (2 to 60; 0 or 1 = every frame). The map keeps its last content in between, so
+# shadows lag by up to N frames. Applies from frame 120.
+# shadow_rate = 0
+# The same for the dynamic cubemap faces (reflections): rendered one frame in N of every 6 (2 to 60; 0 or 1 = every frame).
+# cubemap_rate = 0
+# Replace the game's own SMAA passes (edge detection, blend weights, blend) with a copy of its input, 0 or 1.
+# smaa_bypass = 0
+# Integrated GPU only: let textures use the host-visible heap when video memory fills (0 off, 1 above 74% of the budget,
+# or 50% for compressed ones, 2 for every compressed one), instead of crowding the shared memory twice.
+# tex_uma_host = 0
+# Check an uploaded texture's storage for guest writes once per frame instead of once per submit, 0 or 1.
+# tex_frame_epoch = 0
+# Replace the game's upscaler compute shader with a linear blit of its input on any GPU (on by default on MoltenVK only), 0 or 1.
+# With 1 the blit also takes priority over upscaler = dlss or fsr3 for the game's upscaler dispatch.
+# mvk_upscale_blit = 0
+
 # Vulkan.
 # Vulkan validation layer: checks every call and slows the game down a lot. Needs the layer installed (Vulkan SDK).
 # vk_validation = 0
@@ -122,10 +143,12 @@
 # pc_small. A profile only changes the keys this file does not set, so your own lines and the menu's always win; dkb.log
 # names the profile and why ("cfg: device profile"). Starting points, not measured yet. Read at start.
 #   deck (Steam Deck, by its firmware or APU): fullscreen = 1, window_size = 1280x800, output_res = 1280x800,
-#     render_scale = game, vk_present = fifo, fps_limit = 40, operation_mode = handheld
+#     render_scale = game, vk_present = fifo, fps_limit = 40, and the handheld savings: shadow_rate = 2,
+#     cubemap_rate = 3, astc_bc = 1, tex_uma_host = 1 (operation_mode stays docked: handheld can crop the picture)
 #   legion_go_s (Lenovo Legion Go S, by its firmware or the Ryzen Z2 Go): fullscreen = 1, window_size = 1920x1200,
 #     output_res = 1280x800, render_scale = game, upscaler = fsr, vk_present = mailbox, fps_limit = 40,
-#     operation_mode = handheld, frame_gen = 2x
+#     frame_gen = 2x, and the Deck's handheld savings
+# Where the profile sets no key, a preset you choose (preset, below) fills it in.
 #   pc_small (16 GB of RAM or less, or AMD graphics cards of 8 GB or less; this fork's RX 6600 XT PC): output_res =
 #     1920x1080, vk_present = mailbox, frame_gen = 2x, fps_limit = 60 (the game at 60, shown at 120 on 120 Hz),
 #     upscaler = fsr4 (FSR 3.1 where FSR 4 cannot run, as on an RX 6600 XT under Linux)
@@ -172,6 +195,7 @@
 # 1280x800, 1680x1050, 1920x1200 and 2560x1600 (16:10). Any other size
 # gets the camera's view but a 16:9 HUD, stretched over the picture, unless you build its layout with
 # tools/make_romfs_patches.py --aspect WxH. Read at start.
+# Sizes from 640x360 (from evolis-game's low-spec fork) to 7680x4320 are accepted on Bananza.
 # output_res = 1920x1080
 # 3D render scale: the scene's size relative to the game resolution, game (5/6, the game's own 1600x900 at 1080p) or
 # a percentage (25 to 400, at most 4096 pixels a side); above 100 supersamples the scene (anti-aliasing). Read at start.
@@ -201,10 +225,21 @@
 # window_filter = fsr1
 # Bananza only: auto keeps the game's dynamic 3D resolution (usually two thirds of output_res on each side), full draws
 # the 3D scene at output_res (sharper, more GPU cost; no upscaler then, except that on update 3.2.0 upscaler = fsr3,
-# fsr4 or dlss runs at that size as native anti-aliasing, docs/dkb-testing.md), a ratio from 1.0 to 3.0 draws it at
+# fsr4 or dlss runs at that size as native anti-aliasing, docs/dkb-testing.md), a ratio from 1.0 to 4.0 draws it at
 # output_res divided by that ratio and upscales it to output_res (1.5 with upscaler = dlss: DLSS Quality at output_res).
 # Read at start.
 # scene_res = auto
+# Bananza only: the 3D scene ratio of upscaler = dlss, fsr3 or fsr4 by name, used while scene_res is auto: auto, dlaa
+# (1.0), quality (1.5), balanced (1.724), performance (2.0) or ultra_performance (3.0). Read at start.
+# dlss_mode = auto
+# A set of defaults for a class of PC (output_res, scene_res, upscaler, astc_bc, fps_limit, frame_gen): custom (nothing
+# changes), recommended (from your GPU memory, RAM and processors) or 1 Minimum, 2 Low, 3 Medium, 4 High, 5 Ultra
+# (docs/dkb-testing.md), or lowspec: the integrated GPU profile of docs/dkb-lowend.md (astc = gpu, astc_bc = 1,
+# tex_uma_host = 1, tex_vram_pressure = 72, vram_headroom = 0, shadow_rate = 8, cubemap_rate = 6, replay_threads = 2).
+# A key you set here wins over it. Read at start.
+# preset = custom
+# auto chooses mip levels for the upscaled size with a temporal upscaler below full scene resolution. Restart to apply.
+# lod_bias = off
 # Sharpening of the finished picture, 0 (off) to 100, at any window size, the game resolution's size included, and on the
 # game's own HDR picture too. Takes effect at once.
 # sharpness = 80
@@ -231,11 +266,13 @@
 # The Display tab of the settings menu (F1) has this as Frame generation.
 # frame_gen = off
 # What makes the frames of frame_gen = 2x (experimental): builtin, the default, from the picture alone; fsr3, AMD FSR 3.1's
-# frame interpolation, which also uses the scene's depth and motion. fsr3 runs only while a temporal upscaler (upscaler =
+# frame interpolation, which also uses the scene's depth and motion; dlss (Windows only), NVIDIA's DLSS Frame Generation
+# from the same inputs, on an RTX 40 or newer (NGX decides)
+# (docs/dkb-framegen.md). fsr3 and dlss run only while a temporal upscaler (upscaler =
 # dlss, fsr3 or fsr4) draws the 3D below the output size, at 2x, with the display's refresh over twice the game's rate; a
-# frame it cannot make (no depth or motion, a camera cut, the first frame after a gap) gets the built-in one, and the other
-# frame_gen values always use the built-in one, as does the game's own HDR picture (hdr_native), which AMD's passes do
-# not take. AMD's passes are given the picture copied before the game draws its HUD, so the HUD is not moved with the
+# frame they cannot make (no depth or motion, a camera cut, the first frame after a gap) gets the built-in one, and the other
+# frame_gen values always use the built-in one, as does the game's own HDR picture (hdr_native), which neither
+# takes. Both are given the picture copied before the game draws its HUD, so the HUD is not moved with the
 # scene. Changes while the game runs take effect at once.
 # The menu's Frame generation made by row shows while frame_gen is 2x.
 # frame_gen_by = builtin
@@ -281,8 +318,8 @@
 # lang = en-US
 # System mode reported to the game: docked or handheld.
 # operation_mode = docked
-# Language of the settings menu and the overlay: en, ru or de. Default: the system display language (German or
-# Russian when it is one of them), English otherwise.
+# Language of the settings menu and the overlay: en, ru, zh-Hans or de. Default: the system language (Chinese,
+# Russian or German when it is one of them), English otherwise.
 # menu_lang = en
 
 [audio]
@@ -305,6 +342,13 @@
 # Default: Plus + Minus opens settings. Opt in to a physical Start + Back fullscreen hold instead (0.5 s).
 # Guide/Home and keyboard F1 still open settings in either mode.
 # pad_fullscreen_hold = 0
+# 0: the controller has no shortcuts (no Plus + Minus, Guide/Home or L3 + R3) and every button goes to the game, e.g. on
+# Steam Deck where Steam uses them. Keyboard F1 still opens settings.
+# pad_shortcuts = 1
+# 1: the gamepads keep playing while another window is in front (the Steam overlay, a browser). 0: they count only
+# while the game window is in front, as the keyboard does; a button still held when the window comes back counts once
+# released. Changes take effect at once.
+# pad_background = 1
 # Gamepad motion controls (0 = off) and vibration (0 = off).
 # motion = 1
 # rumble = 1
@@ -313,6 +357,11 @@
 # rumble_strength = 130
 # rumble_curve = 0.6
 # rumble_triggers = 0
+# HD rumble (Switch Pro Controller / Joy-Con): auto uses it on genuine pads, off (the default) sends plain rumble; several third-party Switch Pro pads broke with it (#363, #383).
+# rumble_hd = off
+# Detailed haptics through RenHDrum (DualSense, Switch Pro, Xbox pads) on Windows: auto uses renhdrum.dll when it sits next to dkb.exe (RenHDrum 0.5), off never loads it.
+# It sends HD packets to any 057E:2009 pad regardless of rumble_hd; a third-party Switch Pro pad that drops with rumble_hd = auto will do the same, set renhdrum = off.
+# renhdrum = auto
 # Switch 2 controllers (Pro Controller 2, Joy-Con 2) over Bluetooth LE, with HD rumble: 1 on, 0 off, 2 on and logs
 # every advertising Bluetooth device once (for a report when one is not found). Hold Sync on a controller with the game
 # open to pair it with this PC; after that any button reconnects it. Do not pair it in the system's Bluetooth settings.
@@ -329,7 +378,8 @@
 # pad_layout = auto
 # Bananza: the button prompts for a PlayStation pad (cross, circle, square, triangle, L1 to R2, Options, Create;
 # docs/controls.md, "PlayStation button prompts"). auto takes them when a DualShock or DualSense pad is connected at
-# start, playstation always, switch never. The game reads its fonts at boot, so a change takes effect at the next start.
+# start, playstation always. nintendo and xbox select their respective letter styles. The old switch value keeps the
+# layout-based letter behavior. The game reads its fonts at boot, so a change takes effect at the next start.
 # pad_prompts = auto
 # Gamepad stick dead zone in percent of full deflection (0 to 50). Raise it for a stick that drifts: inside the circle
 # the stick reads centred, and the rest of its travel is scaled to start there.
@@ -363,15 +413,27 @@
 # The extracted RomFS folder the game reads in place of romfs/romfs.bin. The setup writes it when "Use the RomFS where it
 # is" is ticked (--romfs-in-place); the folder must then stay where it is. Default: unset, the packed romfs.bin.
 # romfs_dir =
+# amiibo (docs/amiibo.md): the tag file at the game's NFC reader, a dump of your own figure (.bin, or a Flipper Zero
+# .nfc). The menu's Amiibo tab (F1) sets it from the files of the amiibo folder. Default: unset, no NFC reader.
+# amiibo =
+# The folder the Amiibo tab lists tag files from. Default: the amiibo folder next to dkb.exe.
+# amiibo_dir =
+# The subfolder of the amiibo folder the Amiibo tab shows. The menu writes it. Default: the top folder.
+# amiibo_folder =
 
 [diagnostics]
-# Experimental Switch 2 reads of up to 4 KiB without waiting; requires replay_async = 1. Opt-in only: its background
-# write-back can overwrite mapped CPU writes made after invalidate returns. Keep 0 for synchronous read-back.
+# Experimental Switch 2 reads of up to 4 KiB without waiting for a GPU write still in flight, with either replay. Opt-in
+# only: its background write-back can overwrite mapped CPU writes made after invalidate returns. Keep 0 for
+# synchronous read-back.
 # nx2_read_nowait = 0
+# Copies the render targets the CPU reads back every frame right behind the submission that rendered them, so a read
+# whose render has completed waits for that copy alone instead of the work queued since (docs/dkb-testing.md,
+# DKB_WB_AHEAD). Measured as a gain only together with nx2_read_nowait = 1.
+# wb_ahead = 0
 # Extra lines in the log, comma separated: svc, host, ipc, fs, gfx, perf, sched, audio, present or all. The menu's
 # Performance log sets perf (frame timings). Default: none.
 # trace = perf
-# Flight recorder: keeps the last frames and saves them to a flight folder next to the folder of totk.exe when a frame
+# Flight recorder: keeps the last frames and saves them to a flight folder next to the folder of dkb.exe when a frame
 # takes longer than flight_spike_ms (0 to 60000).
 # flight = 0
 # flight_spike_ms = 100

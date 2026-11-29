@@ -876,7 +876,7 @@ static int find_hole(uint64_t lo, uint64_t hi, uint64_t size, uint64_t align, ui
 
 // Says how the window above the modules is actually laid out when a reservation finds no room there: the size asked
 // for and the largest hole that is left. Runs without vm_lock (a diagnostic: the list moving under it is harmless),
-// and only for TOTK_MEM_HOLES, since memory.c steps down through several sizes on a normal boot.
+// and only for DKB_MEM_HOLES, since memory.c steps down through several sizes on a normal boot.
 static void hole_report(uint64_t lo, uint64_t hi, uint64_t size) {
     uint64_t best = 0, best_at = 0, a = lo;
     while (a < hi) {
@@ -895,7 +895,7 @@ static void hole_report(uint64_t lo, uint64_t hi, uint64_t size) {
         a = q + sz;
     }
     if (hi > a && hi - a > best) best = hi - a, best_at = a;
-    if (!getenv("TOTK_MEM_HOLES")) return;
+    if (!getenv("DKB_MEM_HOLES")) return;
     fprintf(stderr, "platform: no %llu MiB hole above %#llx up to %#llx (the largest left is %llu MiB at %#llx)\n",
             (unsigned long long)(size >> 20), (unsigned long long)lo, (unsigned long long)hi,
             (unsigned long long)(best >> 20), (unsigned long long)best_at);
@@ -1015,11 +1015,15 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
         fault_hook((uint64_t)(uintptr_t)si->si_addr))
         return;
     uintptr_t rip = (uintptr_t)arm_thread_state64_get_pc(u->uc_mcontext->__ss);
-    Dl_info at, self;
-    if (crash_fn && dladdr((void *)rip, &at) && dladdr((void *)plat_crash_hook, &self) && at.dli_fbase == self.dli_fbase) {
+    Dl_info at = {0}, self = {0};
+    if (crash_fn) {   // a fault in another module is reported too, by file name: see linux.c fault_handler
+        int known = dladdr((void *)rip, &at) && at.dli_fbase;
+        dladdr((void *)plat_crash_hook, &self);
         PlatCrash c = {.what = sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error"
                         : sig == SIGILL ? "illegal instruction" : "arithmetic exception",
-                       .code = (uint32_t)sig, .rip = rip, .offset = rip - (uintptr_t)self.dli_fbase, .access = -1};
+                       .code = (uint32_t)sig, .rip = rip, .offset = known ? rip - (uintptr_t)at.dli_fbase : rip,
+                       .access = -1};
+        if (!known || at.dli_fbase != self.dli_fbase) c.module = known && at.dli_fname ? at.dli_fname : "unknown module";
         if (sig == SIGSEGV || sig == SIGBUS) {
             c.access = ec == 0x20 || ec == 0x21 ? 8 : (esr & (1u << 6)) ? 1 : 0;
             c.addr = (uint64_t)(uintptr_t)si->si_addr;
@@ -1046,6 +1050,8 @@ void plat_mem_fault_hook(int (*fn)(uint64_t addr)) {
     fault_hook = fn;
     fault_install();
 }
+
+void plat_mem_lazy_commit_hook(void (*fn)(uint64_t addr, uint64_t size, int post)) { (void)fn; }
 
 const char *plat_crash_dump(void) { return NULL; }
 

@@ -39,13 +39,13 @@ def main():
     parser.add_argument('--out', type=Path, help='generated CPU fixture and results directory')
     args = parser.parse_args()
     source = args.source_root.resolve()
-    package = Path(os.environ['TOTK_TOOLCHAIN']) if os.environ.get('TOTK_TOOLCHAIN') else None
+    package = Path(os.environ['DKB_TOOLCHAIN']) if os.environ.get('DKB_TOOLCHAIN') else None
     cc = args.cc or shutil.which('clang')
     if not cc and package:
         cc = str(package / 'llvm/bin/clang.exe')
     inc = args.vulkan_include or (package / 'runtime/deps/include' if package else ROOT / 'runtime/deps/include')
     if not cc or not (inc / 'vulkan/vulkan.h').is_file() or not (inc / 'vma/vk_mem_alloc.h').is_file():
-        parser.error('provide --cc and --vulkan-include, or set TOTK_TOOLCHAIN to the dependency package')
+        parser.error('provide --cc and --vulkan-include, or set DKB_TOOLCHAIN to the dependency package')
     work = (args.out or ROOT / 'build/test/vk-resource-frontier').resolve()
     work.mkdir(parents=True, exist_ok=True)
     texts = {name: (source / 'runtime' / name).read_text(encoding='utf-8')
@@ -56,7 +56,10 @@ def main():
                     *(('batch_status',) if 'static VkResult batch_status(' in memory else ()), 'retire',
                     'collect_locked', 'defer', 'vk_defer_image', 'vk_defer_view', frontier, 'vk_mem_collect',
                     'vk_mem_shutdown')
-    texture_names = ('make_key', 'same_but_swizzle', 'rel_unlink', 'destroy_tex', 'entry_of', 'slot_resolve')
+    texture_names = ('make_key', 'same_but_swizzle', 'rel_unlink', 'destroy_tex',
+                     *(('tex_is_released', 'tex_same_desc', 'takeback_free') if 'static int tex_same_desc(' in texture else ()),
+                     *(('entry_pick_alias',) if 'static Tex *entry_pick_alias(' in texture else ()),
+                     'entry_of', 'slot_resolve')
     sync_names = ('claim_slot', 'take_slot', 'vk_sync_split', 'vk_sync_submit')
     extracts = {}
 

@@ -309,7 +309,10 @@ class Emitter:
             else:
                 effects.append(flags.effect(ins.cond if k == 'bcond' else ins.code or ''))
         effects.append((False, None))
-        return flags.plan(effects, succ, calls, exits)
+        # Functions that execute MSR FPCR (rt_fpcr_sync) may change MXCSR.DAZ between FCMP and its consumer; keep
+        # packed FCMP flags in those rare functions.
+        lazy_fcmp = not any(ins.code and 'rt_fpcr_sync' in ins.code for ins in insns)
+        return flags.plan(effects, succ, calls, exits, lazy_fcmp=lazy_fcmp)
 
     def patched_effect(self, ins, a):
         """Flag effect of a patched site: both alternatives must have the same one, in at most one word each."""
@@ -467,7 +470,8 @@ class Emitter:
                     _, b, o, v = act
                     st = f'{{ uint64_t ea = c->x[{b}] + {o:#x}ull; ST32(ea, {v:#x}u); }} ' if o >= 0 else \
                          f'{{ uint64_t ea = c->x[{b}] - {-o:#x}ull; ST32(ea, {v:#x}u); }} '
-                emit(i, f'    if (rt_patch_on[{gk}] && !rt_guard_{kind}(c->x[{r}])) {{ {st}goto L_{gt:x}; }}')
+                arg = f'c->x[{r[0]}] + (c->x[{r[1]}] << {r[2]})' if isinstance(r, tuple) else f'c->x[{r}]'
+                emit(i, f'    if (rt_patch_on[{gk}] && !rt_guard_{kind}({arg})) {{ {st}goto L_{gt:x}; }}')
             if a in self.patched:
                 emit(i, patch(i, ins, a))
             elif k == 'op':
@@ -546,7 +550,7 @@ def chunk_text(name, number, emitter, fns):
                    '#ifdef _WIN32\n#define RT_SETJMP setjmp\n#else\n#define RT_SETJMP _setjmp\n#endif\n')
     if emitter.uses_guards:
         protos += ('int rt_guard_ptr(uint64_t p);\nint rt_guard_vcall(uint64_t obj);\n'
-                   'int rt_guard_edge(uint64_t node);\n')
+                   'int rt_guard_edge(uint64_t node);\nint rt_guard_load(uint64_t p);\n')
     return (header(f'{name} chunk {number:04d}') + '#include "cpu.h"\n#include "simd.h"\n\n' + protos + '\n'
             + '\n\n'.join(body) + '\n')
 

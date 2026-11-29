@@ -70,7 +70,7 @@ static int par_mode = -1;                       // DKB_REPLAY_THREADS: 0 off, el
 static int par_threads(void);
 static void par_settle_all(VkExec *ex);    // every pass end par_defer held back goes to the queue
 static int par_settle_ready(VkExec *ex);   // the held pass ends whose slices are recorded go; 1 when none is held
-static uint64_t par_t_collect, par_t_own, par_t_wait, par_t_exec;   // ns on the submitting thread (TOTK_TRACE=perf)
+static uint64_t par_t_collect, par_t_own, par_t_wait, par_t_exec;   // ns on the submitting thread (DKB_TRACE=perf)
 static uint64_t par_wait_max, par_wait_long;   // the longest wait for the workers at a pass end, and waits over 200 us
 // Pass ends held back (par_defer): the held passes oldest first, as slice ranges with their captured pass end.
 #define PAR_DEFER_DEPTH 4
@@ -78,7 +78,7 @@ static uint64_t par_wait_max, par_wait_long;   // the longest wait for the worke
 static int par_defer_mode = -1;
 static struct { int s0, s1; ParTwins twin; uint64_t sig; uint32_t cap_lo, cap_hi, tag; } PDQ[PAR_DEFER_DEPTH];
 // The write-back tag of the walk's GPU writes (vk_mem_wb_tag): it moves past each held pass end, and once the part is
-// submitted, what is tagged up to the pass's own goes back (par_settle_front, TOTK_WB_EARLY). A slice tags its writes
+// submitted, what is tagged up to the pass's own goes back (par_settle_front, DKB_WB_EARLY). A slice tags its writes
 // with its pass's. It only grows, so a range the GPU writes again after its write-back carries a higher tag and is
 // noted again (vk_memory.c vk_mem_gpu_wrote); a submission's end takes every range, whatever its tag.
 static uint32_t wb_tag_walk;
@@ -97,6 +97,8 @@ static int par_no_defer;   // the submission's last collection: nothing is left 
 static int par_unmerged;   // slices recorded whose contexts' frame counters wait for an idle moment
 static void par_room(VkExec *ex);
 static uint64_t par_usd[VK_EXEC_UPD_SNAPS];   // vk_usnap_drops at the start of the pass of each update snapshot
+static uint64_t par_ttb[VK_EXEC_UPD_SNAPS];   // vk_texture_takebacks at the start of the pass of each update snapshot
+static VkDlssJitterView par_jit[VK_EXEC_UPD_SNAPS];   // the upscaler's jitter for the pass of each update snapshot
 static uint64_t par_t0;
 static volatile int64_t par_rec[2][3];          // slices recorded by the submitting thread [0] and workers [1]: count, draws, ns
 static volatile int64_t par_slow[2], par_slow_ns, par_slow_draws;   // slices over 1 ms by each, the longest and its draws
@@ -115,7 +117,45 @@ static int pass_secondary;                      // the next vk_exec_pass_begin o
 static int pass_tried, pass_sliced;             // the open pass: par_start looked at it; it has secondary contents
 static int pass_why;                            // why par_start left the open pass alone (PAR_WHY_*), for the log
 static uint32_t pass_draws;                     // draws of the open pass, for par_hist
-static uint64_t pass_t0;                        // TOTK_TRACE=perf: when the open pass began (perf_ph_unsliced)
+static uint64_t pass_t0;                        // DKB_TRACE=perf: when the open pass began (perf_ph_unsliced)
+// Pass-invariant state of a sliced pass, captured once in par_start and indexed by PC.supd[i] (VK_EXEC_UPD_SNAPS).
+typedef struct {
+    uint64_t fence, submitted_ticks;
+    int in_pass, rt_resolved, render_disabled, has_render_cond;
+    VkExecTarget color[8], depth;
+    uint32_t pass_w, pass_h, pass_layers;
+    int pass_noatt;
+    VkFormat pass_color[8], pass_depth, pass_stencil;
+    uint32_t pass_ncolor, pass_samples;
+    VkImage fbl_img[9];
+    VkImageAspectFlags fbl_aspect[9];
+    int nfbl;
+    uint32_t fbl_mask, pass_serial;
+} ParPassSnap;
+
+// Per-slice draw state (PC.snap[i]), holding only what graphics draws read and copied up to each high-water mark.
+typedef struct {
+    dpool_ref tex_pool, samp_pool;
+    int has_vp, has_scissor;
+    p_scissor scissor;
+    float depth_range[2], point_size, blend_color[4];
+    uint32_t st_vmask[2], st_wmask[2], st_ref[2];
+    p_poly_offset poly_offset;
+    p_prim_restart prim_restart;
+    VkPipeState pipe;
+    const prog_t *prog;
+    int32_t prog_stages;
+    uint64_t push_set0;
+    uint8_t vp_hi, vbuf_hi, ubo_hi[3], ssbo_hi[3], tex_hi[3], samp_hi[3], img_hi[3];
+    uint32_t push0[NVN2_ROOT_WORDS];
+    float vp[16][6];
+    NVNbufferRange vbuf[16];
+    p_bind_buf ubo[3][18], ssbo[3][16];
+    uint64_t tex[3][128], samp[3][128], img[3][32];
+} ParSnap;
+
+static ParPassSnap par_pass[VK_EXEC_UPD_SNAPS];
+
 // The slices and ops of the passes collected since nothing was held back (a batch, par_room): indices run on from pass
 // to pass while earlier passes' slices may still be recorded (par_defer).
 #define PAR_MAX_SLICES 1024      // a pass with more draws than these hold keeps adding to its last slice
@@ -126,7 +166,7 @@ static struct {
     uint64_t sig;
     const op_hdr **ops;                          // the collected ops in order (PAR_MAX_OPS, never moved: workers read it)
     int nops;
-    VkExec *snap;                                // X before each slice's first op (PAR_MAX_SLICES)
+    ParSnap *snap;                               // X's graphics draw state before each slice's first op (PAR_MAX_SLICES)
     int start[PAR_MAX_SLICES], end[PAR_MAX_SLICES];   // each slice's ops; end is set when the slice is published
     int nslices;
     int s0;                                      // the open pass's first slice
@@ -141,6 +181,8 @@ static struct {
     ParTwins twin;                               // the twins its set had learned when it began (par_outputs)
     int oq;                                      // an occlusion query spans the pass: the slices inherit it
     VkQueryControlFlags oq_flags;
+    uint8_t dlss_done;                           // vk_dlss_scene_draw settled for this pass (captured or ineligible)
+    uint8_t inline_binds;                        // 1: par_bind_op handles binds inline (0 when DKB_DRAW_PROFILE is on)
 } PC;
 
 // A recording thread's secondary command buffers: its own pool (pools are used by one thread at a time) and the ones whose
@@ -225,7 +267,7 @@ static ParHist *par_find(uint64_t sig, int add) {
 }
 
 
-// ---- TOTK_TRACE=gfx frame counters
+// ---- DKB_TRACE=gfx frame counters
 
 VkExecFrame vk_exec_frame;
 static struct { const uint8_t *mem; uint32_t w, h, fmt, n; } fw[64];   // textures written this frame
@@ -280,6 +322,8 @@ WEAK void vk_exec_draw_slices_begin(int threads, int snap) { (void)threads, (voi
 WEAK void vk_exec_draw_slice_view(struct DrawCtx *c, int snap) { (void)c, (void)snap; }
 WEAK struct DrawCtx *vk_exec_draw_slice_ctx(int k) { return (void)k, NULL; }
 WEAK void vk_exec_draw_slices_end(int threads) { (void)threads; }
+WEAK int vk_exec_draw_inline_ok(const VkExec *ex) { return (void)ex, 1; }
+WEAK void vk_exec_draw_binds_dirty(VkExec *ex) { (void)ex; }
 WEAK int vk_exec_oq_counting(void) { return 0; }
 WEAK int vk_exec_oq_sliceable(void) { return 1; }
 WEAK int vk_exec_oq_begin_outside(VkExec *ex, VkQueryControlFlags *flags, int *open) { return (void)ex, (void)flags, *open = 0, 0; }
@@ -339,7 +383,7 @@ static int view_format(const tex_t *t, const view_t *v, int blocks, VkFormat *ou
 }
 
 // ---- 3D BC render targets
-// A 3D BC texture has no block views (vk_texture.c create_tex, TOTK_BLOCK_VIEWS_3D): on RDNA2 cards such an image
+// A 3D BC texture has no block views (vk_texture.c create_tex, DKB_BLOCK_VIEWS_3D): on RDNA2 cards such an image
 // made BLOCK_TEXEL_VIEW_COMPATIBLE and 2D_ARRAY_COMPATIBLE took GPU writes past the end of its memory (issue #5). Draws
 // into it through an uncompressed view of its blocks (agl's BC4 encoder fills 32x32x32 and 64x64x64 volumes and their
 // levels at the logo) go to a stand-in: a 2D array of the blocks of one level in the view's format, one layer per
@@ -495,7 +539,7 @@ static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth
     memset(o, 0, sizeof *o);
     o->tex = t;
     if (!t) return;
-    const VkTexImage *img = vk_texture_get(t);
+    const VkTexImage *img = vk_texture_get_target(t);
     // The helper thread makes no texture entry (vk_texture.c entry_of): its part is lost, and the target is not one
     // to report as unrenderable.
     if (!img && vk_spec_helper()) { vk_spec_fail(VK_SPEC_TARGET); return; }
@@ -576,6 +620,17 @@ void vk_exec_noatt_dims(const VkExec *ex, uint32_t *w, uint32_t *h) {
 }
 
 // Resolves ex->rt to this command buffer's images and derives the pass parameters and the pipeline's target formats.
+// DKB_SHADOW_RATE and DKB_CUBEMAP_RATE (from evolis-game's low-spec fork), read once; negatives count as 0. on: either
+// is above 1, the only case in which a pass can be left out (ex->skip_shadow), so with both off the replay does nothing
+// new.
+static struct { int shadow, cube, on; } pass_rates = {-1, -1, 0};
+static void pass_rates_init(void) {
+    if (pass_rates.shadow >= 0) return;
+    int s = cfg_int("DKB_SHADOW_RATE"), c = cfg_int("DKB_CUBEMAP_RATE");
+    pass_rates.cube = c > 0 ? c : 0, pass_rates.on = s > 1 || c > 1;
+    __atomic_store_n(&pass_rates.shadow, s > 0 ? s : 0, __ATOMIC_RELEASE);
+}
+
 static void resolve_rt(VkExec *ex) {
     if (ex->rt_resolved) return;
     ex->rt_resolved = 1;
@@ -617,7 +672,34 @@ static void resolve_rt(VkExec *ex) {
     ex->pass_ncolor = (uint32_t)n;
     ex->pass_samples = samples ? samples : 1;
     ex->pipe.samples = (uint8_t)ex->pass_samples;
+    ex->pipe_serial++;
+    // DKB_SHADOW_RATE=N (from evolis-game's low-spec fork): a square depth-only pass of 1024 or more is rendered one frame
+    // in N and left out in between, so the shadow map keeps its last content; 0 or 1 renders every frame (the default).
+    // Each depth image has its own phase (two, by address), so the maps do not all fall on one frame. Not before frame
+    // 120, so every map is drawn once first. Left alone while a dump is armed, on the upload helper (it never makes
+    // passes) and in a slice, which must agree with the pass the walk opened.
+    pass_rates_init();
+    const int shadow_rate = pass_rates.shadow, cube_rate = pass_rates.cube;
+    int has_color = 0;
+    for (int i = 0; i < n; i++)
+        if (ex->color[i].image) { has_color = 1; break; }
+    ex->skip_shadow = 0;
+    if (!vk_dump_armed && !vk_spec_helper() && !par_slice && !ex->pass_noatt) {
+        uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        if (shadow_rate > 1 && f >= 120 && !has_color && ex->pass_depth && ex->pass_w >= 1024 && ex->pass_w == ex->pass_h) {
+            uint64_t slot = (((uintptr_t)ex->depth.image >> 6) + ex->depth.base_layer) & 1u;
+            if (((f + slot) % (uint64_t)shadow_rate) != 0) ex->skip_shadow = 1;
+        } else if (cube_rate > 1 && f >= 120 && n == 1 && ex->color[0].image && ex->color[0].img &&
+                   ex->color[0].img->layers == 6 && ex->pass_w == 128 && ex->pass_h == 128 && ex->pass_depth) {
+            // DKB_CUBEMAP_RATE=N (also from evolis-game's low-spec fork): the same for the 128x128 passes that draw a
+            // dynamic cubemap's six faces, one frame in N (counted in steps of 6 frames, so the six faces of a
+            // refresh stay together).
+            if (((f / 6) % (uint64_t)cube_rate) != 0) ex->skip_shadow = 1;
+        }
+    }
 }
+
+void vk_exec_resolve_targets(VkExec *ex) { resolve_rt(ex); }
 
 // The attachment view of a target. A registered texture's view lives as long as its image (vk_exec_target_view); any
 // other image's view is made for this command buffer and freed at its fence.
@@ -795,7 +877,7 @@ static void barrier_to(VkExec *ex, const VkImage *want, const VkImageAspectFlags
 
 void vk_exec_barrier(VkExec *ex) { barrier_to(ex, NULL, NULL, 0); }
 
-// Consecutive dispatches (TOTK_CS_BARRIER). Every dispatch gets a full barrier before it by default (0), as before.
+// Consecutive dispatches (DKB_CS_BARRIER). Every dispatch gets a full barrier before it by default (0), as before.
 // While terrain breaks, the game's compute work is long runs of one-wave dispatches (RGP on an RX 9070 XT: one
 // workgroup of 32 threads, about 22 us a wave, a compute pass of 3.7 ms), so with a barrier before each one compute
 // unit works at a time. Each full barrier also flushed and invalidated the colour, depth, L2 and scalar caches.
@@ -816,12 +898,12 @@ static int cs_mode = -1;   // 0 full barriers, 1 compute barriers, 2 the two in 
 static uint64_t cs_after_game, cs_after_none, cs_skipped;   // perf: dispatches after compute work
 static int cs_barrier_on(void) {
     if (cs_mode < 0) {
-        const char *e = cfg_get("TOTK_CS_BARRIER");
+        const char *e = cfg_get("DKB_CS_BARRIER");
         cs_mode = e && !strcmp(e, "game") ? 3 : rt_knob("CS_BARRIER", "0");
         static const char *const how[] = {"full barriers", "compute barriers", "compute or full barriers in the A/B blocks",
                                           "the game's barriers alone (experimental)"};
         static const char *const val[] = {"0", "1", "ab", "game"};
-        rt_log("vk: consecutive dispatches are ordered by %s (TOTK_CS_BARRIER=%s)", how[cs_mode], val[cs_mode]);
+        rt_log("vk: consecutive dispatches are ordered by %s (DKB_CS_BARRIER=%s)", how[cs_mode], val[cs_mode]);
     }
     return cs_mode == 3 ? 1 : RT_KNOB_ON(cs_mode);
 }
@@ -861,6 +943,7 @@ void vk_exec_pass_begin(VkExec *ex) {
     if (ex->in_pass) return;
     if (par_slice) { vk_exec_par_hazard(); return; }   // a slice cannot open a pass (parallel passes)
     resolve_rt(ex);
+    if (ex->skip_shadow) return;
     // Learned targets (VkTexImage.fb_learned) are attached in the feedback layout
     VkImage want[9];
     VkImageAspectFlags wasp[9];
@@ -901,7 +984,7 @@ void vk_exec_pass_begin(VkExec *ex) {
                           .pDepthAttachment = ex->pass_depth ? &da : NULL,
                           .pStencilAttachment = ex->pass_stencil ? &sa : NULL,
                           .flags = pass_secondary ? VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT : 0};
-    if (ex == &X) {   // TOTK_PASS_GPU: the pass's size, attachments, formats and samples as its key
+    if (ex == &X) {   // DKB_PASS_GPU: the pass's size, attachments, formats and samples as its key
         const VkExecTarget *c0 = &ex->color[0];
         uint64_t cf = ex->pass_ncolor && c0->image ? (uint64_t)c0->format : 0;
         uint64_t df = d->image && (ex->pass_depth || ex->pass_stencil) ? (uint64_t)d->format : 0;
@@ -944,7 +1027,7 @@ void vk_exec_pass_end(VkExec *ex) {
         if (!pass_sliced && par_mode > 0)
             par_unsliced[pass_draws < 64 ? 0 : pass_draws < 256 ? 1 : pass_draws < 1024 ? 2 : 3] += pass_draws;
         // A layer's first frame draws into render targets made for it: their passes have no history, so all of them
-        // are recorded here, unsliced (par_start, PAR_WHY_NEW). TOTK_TRACE=perf adds up their time for a slow frame.
+        // are recorded here, unsliced (par_start, PAR_WHY_NEW). DKB_TRACE=perf adds up their time for a slow frame.
         if (pass_t0 && !pass_sliced && pass_why == PAR_WHY_NEW && pass_draws >= PAR_MIN_DRAWS)
             perf_ph_unsliced(kern_now_ns() - pass_t0, pass_draws);
         ParHist *e = par_find(sig, pass_draws >= PAR_MIN_DRAWS);
@@ -1009,11 +1092,40 @@ VkBuffer vk_exec_inline_buffer(VkDeviceSize size) {
     return t->b;
 }
 
+// Bananza ultrawide (runtime/dkb_wide.c, set dkbwide): the dkbwide UI sites divide the x row of every fresh UI
+// projection by aspect / 16:9, so the 1920x1080 layout canvas lands in a 16:9 band centred on the display. ui2d scissor
+// panes (HudStatus S_Scissor_00, which clips the Bananza badges next to the Bananergy ring) still get a pixel rectangle
+// computed for a canvas that fills the whole width, so the clip lands outside the narrowed HUD: the selected badge
+// inside the ring is clipped away and the badge row is cut. Apply the same mapping to a narrower scissor of a draw that
+// covers the whole width of a display-shaped target (the UI pass, at output_res or at the 2/3 render3d size), so the clip follows the HUD. Full-width
+// scissors, other targets and draws with a smaller viewport (the 3D scene, captures) keep the game's rectangle.
+static void dkb_wide_ui_scissor(const VkExec *ex, int64_t *x0, int64_t *x1) {
+    unsigned out[2];
+    if (!dkb_wide_output(out) || out[0] * 9 <= out[1] * 16) return;
+    int64_t w = ex->pass_w, h = ex->pass_h;
+    if (*x0 <= 0 && *x1 >= w) return;   // full-width scissor: nothing to map
+    // the HUD is drawn into the display-sized image or, with render3d (scene_res auto), into the 2/3 one
+    // (2293x960 at 3440x1440): accept any target with the display's shape, at least half its width
+    int64_t skew = w * (int64_t)out[1] - h * (int64_t)out[0];
+    int same_size = w * 2 >= (int64_t)out[0] && (skew < 0 ? -skew : skew) <= (int64_t)out[0];
+    // viewport spans the whole target width (the y row may be flipped, so only x and width are compared)
+    int vp_full = !ex->has_vp ||
+                  (fabs(fmin(ex->vp[0][0], ex->vp[0][0] + ex->vp[0][2])) < 0.5 && fabs(fabs(ex->vp[0][2]) - w) < 0.5);
+    int apply = same_size && vp_full;
+    if (!apply) return;
+    double factor = ((double)out[0] / out[1]) / (16.0 / 9.0), cx = w * 0.5;
+    *x0 = (int64_t)floor(cx + ((double)*x0 - cx) / factor);
+    *x1 = (int64_t)ceil(cx + ((double)*x1 - cx) / factor);
+    static int logged;
+    if (!logged) logged = 1, rt_log("vk_exec: ultrawide UI scissor follows the narrowed HUD (factor %.4f)", factor);
+}
+
 VkRect2D vk_exec_scissor(const VkExec *ex) {
     int64_t w = ex->pass_w, h = ex->pass_h;
     if (!ex->has_scissor) return (VkRect2D){{0, 0}, {(uint32_t)w, (uint32_t)h}};
     int64_t x0 = ex->scissor.x, y0 = ex->scissor.y;
     int64_t x1 = x0 + ex->scissor.w, y1 = y0 + ex->scissor.h;
+    dkb_wide_ui_scissor(ex, &x0, &x1);
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > w) x1 = w;
@@ -1037,6 +1149,7 @@ static int whole_target(const VkExec *ex, const VkExecTarget *t) {
 
 static void clear_attachment(VkExec *ex, const VkClearAttachment *a) {
     vk_exec_pass_begin(ex);
+    if (!ex->in_pass) return;   // a pass left out (skip_shadow) opens nothing, so there is nothing to clear
     VkClearRect cr = {vk_exec_scissor(ex), 0, ex->pass_layers};
     if (!cr.rect.extent.width || !cr.rect.extent.height) return;
     vkCmdClearAttachments(ex->cb, 1, a, 1, &cr);
@@ -1048,6 +1161,7 @@ static void clear_color(VkExec *ex, const p_clear_color *c) {
     FRAME->clears++;
     if (ex->render_disabled) return;
     resolve_rt(ex);
+    if (ex->skip_shadow) return;
     int i = c->index;
     if (i < 0 || i >= (int)ex->pass_ncolor || !ex->color[i].image) {
         warn_once(W_CLEAR_TARGET, "colour clear of target %d, which is not bound or not renderable: skipped", i);
@@ -1078,6 +1192,7 @@ static void clear_color(VkExec *ex, const p_clear_color *c) {
 static void clear_ds(VkExec *ex, const p_clear_ds *c) {
     if (ex->render_disabled) return;
     resolve_rt(ex);
+    if (ex->skip_shadow) return;
     const VkExecTarget *t = &ex->depth;
     if (!t->image) return;
     VkImageAspectFlags asp = 0;
@@ -1138,34 +1253,35 @@ static void set_rt(VkExec *ex, const p_set_rt *r) {
     vk_exec_pass_end(ex);
     ex->rt = *r;
     ex->rt_resolved = 0;
+    ex->skip_shadow = 0;
 }
 
 // ---- command buffer parts
 // NVN starts the GPU as soon as commands are submitted; one Vulkan command buffer per submission starts it only after
-// the whole replay. Between passes, once TOTK_SPLIT_DRAWS (64; 0 off) draws and dispatches were recorded since the
+// the whole replay. Between passes, once DKB_SPLIT_DRAWS (64; 0 off) draws and dispatches were recorded since the
 // last part, the part goes to the queue (vk_sync_split) and the replay continues in a new command buffer. Only
 // command-buffer state is lost there (bindings and dynamic state: vk_exec_draw_new_cb, ex->dirty); barriers, layouts and
 // queries are not: a barrier's first scope is everything earlier in submission order, image layouts belong to the image,
 // and occlusion queries end with their pass. Fences, completion callbacks and reports stay per submission: only the last
 // part signals the value. nxnative commits every 64 draws between passes; MacNativeGames after 30, then every 40.
-// A part also spans at least TOTK_SPLIT_US (1000) of replay time: a split costs about 40 us of the render thread
+// A part also spans at least DKB_SPLIT_US (1000) of replay time: a split costs about 40 us of the render thread
 // (the wait for the recorder, a command buffer, the mirror prologue; vkQueueSubmit2, as much again, is the recorder's
-// with TOTK_REC_SUBMIT, vk_rec.c rec_submit), and a fight frame of 2,000 draws made 15 parts on the 7900X;
+// with DKB_REC_SUBMIT, vk_rec.c rec_submit), and a fight frame of 2,000 draws made 15 parts on the 7900X;
 // a millisecond of recording is a fraction of a millisecond of GPU work, so the GPU still starts early.
 static int split_n = -1, split_draws, part_start;
-static int par_no_split;   // TOTK_REPLAY_PAR=check: the draws being compared stay in one command buffer, as the helper's
+static int par_no_split;   // DKB_REPLAY_PAR=check: the draws being compared stay in one command buffer, as the helper's
 static uint64_t split_ns, part_t0;
 static uint64_t n_parts, n_subs;
 
 static void maybe_split(VkExec *ex) {
     if (split_n < 0) {
-        split_n = cfg_int("TOTK_SPLIT_DRAWS");
+        split_n = cfg_int("DKB_SPLIT_DRAWS");
         if (split_n < 0) split_n = 0;
-        int us = cfg_int("TOTK_SPLIT_US");
-        // With the replay recorded on several threads (TOTK_REPLAY_THREADS above 1) the default is 300 us: in the
+        int us = cfg_int("DKB_SPLIT_US");
+        // With the replay recorded on several threads (DKB_REPLAY_THREADS above 1) the default is 300 us: in the
         // hills region on eight threads, parts of at least 300 us gave 47-49 fps against 43-47 with 1000 us and 45-47
         // with none, since the GPU starts sooner on the big passes the game waits for within the frame.
-        if (!cfg_is_set("TOTK_SPLIT_US") && par_threads() > 1) us = 300;
+        if (!cfg_is_set("DKB_SPLIT_US") && par_threads() > 1) us = 300;
         split_ns = us > 0 ? (uint64_t)us * 1000 : 0;
         rt_log("vk: replay command buffer split every %d draws between passes, parts of at least %d us%s", split_n,
                us > 0 ? us : 0, split_n ? "" : " (off)");
@@ -1176,6 +1292,7 @@ static void maybe_split(VkExec *ex) {
     split_draws = 0;
     if (ex->recorded == part_start) return;
     ex->cb = vk_sync_split();
+    vk_mem_wb_tag(++wb_tag_walk);   // the walk's writes from here on are in later parts
     part_start = ex->recorded;
     part_t0 = kern_now_ns();
     ex->dirty = VK_EXEC_DIRTY_ALL;
@@ -1220,6 +1337,7 @@ int vk_exec_read_buffer(VkExec *ex, uint64_t addr, uint64_t size, void *out) {
     VK_MEM_BOUND(source);
     par_settle_all(ex);   // the held parts belong to the prefix
     ex->cb = vk_sync_split_wait();   // this prefix, not ex->fence (only the final part signals that value)
+    vk_mem_wb_tag(++wb_tag_walk);   // the walk's writes from here on are in later parts
     split_draws = 0;
     part_start = ex->recorded;
     part_t0 = kern_now_ns();
@@ -1244,7 +1362,11 @@ static int state_op(VkExec *ex, uint32_t op, const void *a) {
     case OP_VIEWPORTS: {
         const p_viewports *v = a;
         for (int i = 0; i < v->n && v->first + i < 16; i++)
-            if (v->first + i >= 0) memcpy(ex->vp[v->first + i], v->v[i], sizeof ex->vp[0]);
+            if (v->first + i >= 0) {
+                int idx = v->first + i;
+                memcpy(ex->vp[idx], v->v[i], sizeof ex->vp[0]);
+                if (idx + 1 > ex->vp_hi) ex->vp_hi = (uint8_t)(idx + 1);
+            }
         ex->has_vp = 1;
         ex->dirty |= VK_EXEC_DIRTY_VIEWPORT;
         break;
@@ -1279,12 +1401,12 @@ static int state_op(VkExec *ex, uint32_t op, const void *a) {
         memcpy(ex->blend_color, ((const p_blend_color *)a)->rgba, sizeof ex->blend_color);
         ex->dirty |= VK_EXEC_DIRTY_BLEND_CONST;
         break;
-    case OP_DEPTH_CLAMP: ex->pipe.depth_clamp = ((const p_flag *)a)->value != 0; break;
-    case OP_RASTER_DISCARD: ex->pipe.raster_discard = ((const p_flag *)a)->value != 0; break;
+    case OP_DEPTH_CLAMP: ex->pipe.depth_clamp = ((const p_flag *)a)->value != 0; ex->pipe_serial++; break;
+    case OP_RASTER_DISCARD: ex->pipe.raster_discard = ((const p_flag *)a)->value != 0; ex->pipe_serial++; break;
     case OP_PRIM_RESTART: ex->prim_restart = *(const p_prim_restart *)a; break;
     case OP_COPY_STRIDE: ex->copy_stride = ((const p_copy_stride *)a)->stride; break;
-    case OP_SET_TEX_POOL: ex->tex_pool = ((const p_set_pool *)a)->pool, ex->tex_serial++; break;
-    case OP_SET_SAMP_POOL: ex->samp_pool = ((const p_set_pool *)a)->pool, ex->tex_serial++; break;
+    case OP_SET_TEX_POOL: ex->tex_pool = ((const p_set_pool *)a)->pool, ex->tex_serial++, ex->fs_tex_serial++; break;
+    case OP_SET_SAMP_POOL: ex->samp_pool = ((const p_set_pool *)a)->pool, ex->tex_serial++, ex->fs_tex_serial++; break;
     default: return 0;
     }
     return 1;
@@ -1300,7 +1422,7 @@ static void views_to_fence(VkExec *ex, uint64_t fence) {   // the views made for
     ex->nviews = 0;
 }
 
-// ---- a run shared with the helper threads (vk_spec.h, TOTK_REPLAY_PAR)
+// ---- a run shared with the helper threads (vk_spec.h, DKB_REPLAY_PAR)
 // A run is a stretch of the op stream made of state, binds, clears and draws only: nothing in it reads back what the
 // GPU wrote, signals the guest or changes the order of GPU writes into guest memory. At the start of a run the replay
 // thread looks ahead to its end (par_scan) and picks the draws it leaves to the helpers (par_plan): those from a cut
@@ -1382,7 +1504,7 @@ static struct {
     uint32_t ntaken;                    // parts of this run taken so far
     int planned;                        // every part of the plan was launched: the plan learns from this run
     uint64_t world, mirror, usnap;      // the generations at the launch
-    VkExecFrame chk_frame;              // TOTK_REPLAY_PAR=check: this thread's counters where the part begins
+    VkExecFrame chk_frame;              // DKB_REPLAY_PAR=check: this thread's counters where the part begins
     uint64_t chk_parts, chk_bad;        // parts compared, and those that differed
     uint64_t chk_word[VK_EXEC_DIG_W];   // by the first word of the digest that differed
     const op_hdr *draws[PAR_RUN_MAX];   // the run's draw ops
@@ -1449,7 +1571,7 @@ static void par_walk(VkExec *ex, const op_hdr *h, const op_hdr *end, int state_o
             if (!state_only) vk_exec_barrier(ex);
             break;
         case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND:
-            if (state_only) break;
+            if (state_only || ex->skip_shadow) break;
             fr->draws_seen++;
             vk_exec_draw_digest_draw(ex);
             // fall through
@@ -1770,8 +1892,9 @@ static const op_hdr *par_join(VkExec *ex, const op_hdr *h) {
         return h;
     }
     // This thread's part if it recorded one, then the helper's, then a new command buffer for what follows.
-    if (!behind) ex->cb = vk_sync_split(), n_parts++;
+    if (!behind) ex->cb = vk_sync_split(), vk_mem_wb_tag(++wb_tag_walk), n_parts++;
     vk_sync_split_insert(p->H.cb);
+    vk_mem_wb_tag(++wb_tag_walk);
     n_parts++;
     for (int j = 0; j < PW[i].n; j++) {
         vk_texture_gpu_written_late(PW[i].w[j].t.tex);
@@ -1785,12 +1908,14 @@ static const op_hdr *par_join(VkExec *ex, const op_hdr *h) {
     // The replay state after the part is the helper's: everything from the render targets to the bindings. The command
     // buffer is new, the targets are resolved again, and no memo of this thread's translator knows the state.
     uint32_t tex_serial = (ex->tex_serial > p->H.tex_serial ? ex->tex_serial : p->H.tex_serial) + 1;
+    uint32_t fs_tex_serial = (ex->fs_tex_serial > p->H.fs_tex_serial ? ex->fs_tex_serial : p->H.fs_tex_serial) + 1;
+    uint32_t pipe_serial = (ex->pipe_serial > p->H.pipe_serial ? ex->pipe_serial : p->H.pipe_serial) + 1;
     uint32_t pass_serial = (ex->pass_serial > p->H.pass_serial ? ex->pass_serial : p->H.pass_serial) + 1;
     memcpy((char *)ex + offsetof(VkExec, rt), (const char *)&p->H + offsetof(VkExec, rt),
            offsetof(VkExec, views) - offsetof(VkExec, rt));
     ex->in_pass = 0, ex->dirty = VK_EXEC_DIRTY_ALL, ex->rt_resolved = 0;
     ex->nfbl = 0, ex->fbl_mask = 0, ex->fb_dirty = 0, ex->fb_fs = NULL;
-    ex->tex_serial = tex_serial, ex->pass_serial = pass_serial;
+    ex->tex_serial = tex_serial, ex->fs_tex_serial = fs_tex_serial, ex->pipe_serial = pipe_serial, ex->pass_serial = pass_serial;
     vk_exec_draw_rebase(ex);
     split_draws = 0;
     part_start = ex->recorded;
@@ -1803,7 +1928,7 @@ static const op_hdr *par_join(VkExec *ex, const op_hdr *h) {
     return p->hend;
 }
 
-// TOTK_REPLAY_PAR=check, at the end of a part its helper and this thread translated: the same draws bound and
+// DKB_REPLAY_PAR=check, at the end of a part its helper and this thread translated: the same draws bound and
 // recorded the same, and left the same replay state.
 static void par_check(VkExec *ex) {
     const ParPart *p = &P.part[P.ci];
@@ -1979,8 +2104,108 @@ static VkCommandBuffer par_secondary(ParPool *pp) {   // on the thread that owns
     return cb;
 }
 
+static void par_pass_take(ParPassSnap *p, const VkExec *ex) {
+    p->fence = ex->fence, p->submitted_ticks = ex->submitted_ticks;
+    p->in_pass = ex->in_pass, p->rt_resolved = ex->rt_resolved;
+    p->render_disabled = ex->render_disabled, p->has_render_cond = ex->has_render_cond;
+    memcpy(p->color, ex->color, sizeof p->color);
+    p->depth = ex->depth;
+    p->pass_w = ex->pass_w, p->pass_h = ex->pass_h, p->pass_layers = ex->pass_layers;
+    p->pass_noatt = ex->pass_noatt;
+    memcpy(p->pass_color, ex->pass_color, sizeof p->pass_color);
+    p->pass_depth = ex->pass_depth, p->pass_stencil = ex->pass_stencil;
+    p->pass_ncolor = ex->pass_ncolor, p->pass_samples = ex->pass_samples;
+    memcpy(p->fbl_img, ex->fbl_img, sizeof p->fbl_img);
+    memcpy(p->fbl_aspect, ex->fbl_aspect, sizeof p->fbl_aspect);
+    p->nfbl = ex->nfbl, p->fbl_mask = ex->fbl_mask, p->pass_serial = ex->pass_serial;
+}
+
+static void par_pass_load(VkExec *w, const ParPassSnap *p) {
+    w->fence = p->fence, w->submitted_ticks = p->submitted_ticks;
+    w->in_pass = p->in_pass, w->rt_resolved = p->rt_resolved;
+    w->render_disabled = p->render_disabled, w->has_render_cond = p->has_render_cond;
+    memcpy(w->color, p->color, sizeof w->color);
+    w->depth = p->depth;
+    w->pass_w = p->pass_w, w->pass_h = p->pass_h, w->pass_layers = p->pass_layers;
+    w->pass_noatt = p->pass_noatt;
+    memcpy(w->pass_color, p->pass_color, sizeof w->pass_color);
+    w->pass_depth = p->pass_depth, w->pass_stencil = p->pass_stencil;
+    w->pass_ncolor = p->pass_ncolor, w->pass_samples = p->pass_samples;
+    memcpy(w->fbl_img, p->fbl_img, sizeof w->fbl_img);
+    memcpy(w->fbl_aspect, p->fbl_aspect, sizeof w->fbl_aspect);
+    w->nfbl = p->nfbl, w->fbl_mask = p->fbl_mask, w->pass_serial = p->pass_serial;
+}
+
+#define PAR_SLICE_LOAD(dst, src, dhi, shi) do { \
+    uint8_t n_ = (shi), old_ = (dhi); \
+    if (n_) memcpy((dst), (src), (size_t)n_ * sizeof (dst)[0]); \
+    if (old_ > n_) memset((dst) + n_, 0, (size_t)(old_ - n_) * sizeof (dst)[0]); \
+    (dhi) = n_; \
+} while (0)
+
+static void par_snap_take(ParSnap *s, const VkExec *ex) {
+    s->tex_pool = ex->tex_pool, s->samp_pool = ex->samp_pool;
+    s->has_vp = ex->has_vp, s->has_scissor = ex->has_scissor;
+    s->scissor = ex->scissor;
+    memcpy(s->depth_range, ex->depth_range, sizeof s->depth_range);
+    s->point_size = ex->point_size;
+    memcpy(s->blend_color, ex->blend_color, sizeof s->blend_color);
+    memcpy(s->st_vmask, ex->st_vmask, sizeof s->st_vmask);
+    memcpy(s->st_wmask, ex->st_wmask, sizeof s->st_wmask);
+    memcpy(s->st_ref, ex->st_ref, sizeof s->st_ref);
+    s->poly_offset = ex->poly_offset;
+    s->prim_restart = ex->prim_restart;
+    s->pipe = ex->pipe;
+    s->prog = ex->prog, s->prog_stages = ex->prog_stages;
+    s->push_set0 = ex->push_set[0][0];
+    if (s->push_set0) memcpy(s->push0, ex->push[0][0], sizeof s->push0);
+    s->vp_hi = ex->vp_hi;
+    if (s->vp_hi) memcpy(s->vp, ex->vp, (size_t)s->vp_hi * sizeof s->vp[0]);
+    s->vbuf_hi = ex->vbuf_hi;
+    if (s->vbuf_hi) memcpy(s->vbuf, ex->vbuf, (size_t)s->vbuf_hi * sizeof s->vbuf[0]);
+    for (int st = 0; st < 3; st++) {
+        s->ubo_hi[st] = ex->ubo_hi[st];
+        if (s->ubo_hi[st]) memcpy(s->ubo[st], ex->ubo[st], (size_t)s->ubo_hi[st] * sizeof s->ubo[0][0]);
+        s->ssbo_hi[st] = ex->ssbo_hi[st];
+        if (s->ssbo_hi[st]) memcpy(s->ssbo[st], ex->ssbo[st], (size_t)s->ssbo_hi[st] * sizeof s->ssbo[0][0]);
+        s->tex_hi[st] = ex->tex_hi[st];
+        if (s->tex_hi[st]) memcpy(s->tex[st], ex->tex[st], (size_t)s->tex_hi[st] * sizeof s->tex[0][0]);
+        s->samp_hi[st] = ex->samp_hi[st];
+        if (s->samp_hi[st]) memcpy(s->samp[st], ex->samp[st], (size_t)s->samp_hi[st] * sizeof s->samp[0][0]);
+        s->img_hi[st] = ex->img_hi[st];
+        if (s->img_hi[st]) memcpy(s->img[st], ex->img[st], (size_t)s->img_hi[st] * sizeof s->img[0][0]);
+    }
+}
+
+static void par_snap_load(VkExec *w, const ParSnap *s) {
+    w->tex_pool = s->tex_pool, w->samp_pool = s->samp_pool;
+    w->has_vp = s->has_vp, w->has_scissor = s->has_scissor;
+    w->scissor = s->scissor;
+    memcpy(w->depth_range, s->depth_range, sizeof w->depth_range);
+    w->point_size = s->point_size;
+    memcpy(w->blend_color, s->blend_color, sizeof w->blend_color);
+    memcpy(w->st_vmask, s->st_vmask, sizeof w->st_vmask);
+    memcpy(w->st_wmask, s->st_wmask, sizeof w->st_wmask);
+    memcpy(w->st_ref, s->st_ref, sizeof w->st_ref);
+    w->poly_offset = s->poly_offset;
+    w->prim_restart = s->prim_restart;
+    w->pipe = s->pipe;
+    w->prog = s->prog, w->prog_stages = s->prog_stages;
+    w->push_set[0][0] = s->push_set0;
+    if (s->push_set0) memcpy(w->push[0][0], s->push0, sizeof s->push0);
+    PAR_SLICE_LOAD(w->vp, s->vp, w->vp_hi, s->vp_hi);
+    PAR_SLICE_LOAD(w->vbuf, s->vbuf, w->vbuf_hi, s->vbuf_hi);
+    for (int st = 0; st < 3; st++) {
+        PAR_SLICE_LOAD(w->ubo[st], s->ubo[st], w->ubo_hi[st], s->ubo_hi[st]);
+        PAR_SLICE_LOAD(w->ssbo[st], s->ssbo[st], w->ssbo_hi[st], s->ssbo_hi[st]);
+        PAR_SLICE_LOAD(w->tex[st], s->tex[st], w->tex_hi[st], s->tex_hi[st]);
+        PAR_SLICE_LOAD(w->samp[st], s->samp[st], w->samp_hi[st], s->samp_hi[st]);
+        PAR_SLICE_LOAD(w->img[st], s->img[st], w->img_hi[st], s->img_hi[st]);
+    }
+}
+
 // Inherits the open pass: its attachment formats as vkCmdBeginRendering saw them (a slot without a view: UNDEFINED).
-static void par_begin_secondary(const VkExec *ex, VkCommandBuffer cb, int oq, VkQueryControlFlags oq_flags) {
+static void par_begin_secondary(const ParPassSnap *ex, VkCommandBuffer cb, int oq, VkQueryControlFlags oq_flags) {
     VkFormat color[8];
     for (uint32_t i = 0; i < ex->pass_ncolor && i < 8; i++) color[i] = ex->color[i].image ? ex->pass_color[i] : VK_FORMAT_UNDEFINED;
     const VkExecTarget *d = &ex->depth;
@@ -2008,11 +2233,13 @@ static void par_wake_workers(void);
 static int par_nworkers;
 
 // At a draw outside a pass: 1 when the pass it opens is sliced (the pass is then open, with secondary contents).
-// TOTK_REPLAY_THREADS (0: off), read once. Unset, it is 6 when the process may run on 12 or more logical processors, 4
-// on 8 to 11, 3 on 4 to 7 and 0 below that. On 6 and 4 (a Ryzen 7 5700X held to its first 6 or 4 logical processors,
+// DKB_REPLAY_THREADS (0: off), read once. Unset, it is 6 when the process may run on 12 or more logical processors, 4
+// on 6 to 11, 3 on 4 and 5 and 0 below that. On 6 and 4 (a Ryzen 7 5700X held to its first 6 or 4 logical processors,
 // RTX 5060 Ti, the layer -200 recording at 1920x1080, 60 fps limit), 3 threads cut the first minute's frames over 50 ms
 // from 155 to 169 to 15 to 17 (6) and from 148 to 203 to 47 (4), at 43 against 40 fps and 41 against 38; 2 threads
-// gave nothing and 4 on 6 matched 3. Above that: in the layer -101 scene (RTX 5060 Ti, 1920x1080, 60 fps limit) 4 threads gave 57.0 and
+// gave nothing and 4 on 6 matched 3 there. In the 1.0.0 tutorial cave (same machine and settings, three runs each,
+// interleaved) 4 threads on 6 held 58.6 to 58.8 fps against 55.7 to 56.3 with 3, so 6 and 7 take 4; on 4, 4 threads
+// gave 49.8 against 49.3, within the spread, and 0, 1 and 2 gave 37.6, 37.7 and 46.2, so 4 and 5 keep 3. Above that: in the layer -101 scene (RTX 5060 Ti, 1920x1080, 60 fps limit) 4 threads gave 57.0 and
 // 57.2 fps and 63 to 77 frames over 25 ms a minute, against 52.7 and 53.6 fps and 177 to 226 frames without
 // (docs/dkb-lowend.md). On 16 (Ryzen 7 9800X3D, RTX 5090) the Hilltop Layer of Surf Hills (3.2.0, 28,500 draws a frame)
 // replayed in 12.4 ms a frame with 6 against 14.9 with 4 (45 to 47 fps against 42), the route's Lake Level in 5.9 to 6.0
@@ -2022,19 +2249,23 @@ static int par_nworkers;
 // 7 7700 (16) with an RX 9070 XT (Windows, driver 26.10 and 26.11) sliced passes ran over many sessions of free play
 // and the Hilltop hills with 5 to 8 threads, without device loss or glitch. In the hills (3.2.0, about 24,000 to 27,000
 // draws a frame), 5 threads replayed a frame about 2% slower than 6 to 8, which were even within the runs' spread, and
-// 6 had the deepest drops (worst 60-frame windows 42 to 46 fps against 50 to 54 with 7 or 8). That is one card, so only
-// its chip takes the default (vk_caps.amd_slices: Navi 48, device 0x7550, on AMD's proprietary driver). Every other AMD
-// GPU and driver stays at 0 until it is measured: RDNA 1 and 2 (a Radeon 610M lost the device, issue #84), RDNA 3 and
-// 3.5 (a ROG Xbox Ally X, a Radeon 890M on Adrenalin 26.10.1, lost it too, issue #155), other RDNA 4 chips, AMDVLK
-// and RADV.
+// 6 had the deepest drops (worst 60-frame windows 42 to 46 fps against 50 to 54 with 7 or 8). Players then ran other
+// discrete cards on the same driver without device loss: an RX 7900 XTX with 4 threads (41 to 54.5 fps at 4K, issue
+// #141), an RX 6650 XT with 4 (58.9 fps over 33 minutes, #141) and an RX 7800 XT with 8 (30 to 45 minutes, a steady 60
+// in Sublayer 200, #418). So every discrete AMD GPU on the proprietary driver takes the default (vk_caps.amd_slices).
+// Integrated AMD GPUs stay at 0: a Radeon 610M (issue #84) and a Radeon 890M in a ROG Xbox Ally X (Adrenalin 26.10.1,
+// issue #155) lost the device with them. Discrete GPUs on RADV take the default too: set by hand, an RX 6800 XT
+// (Mesa 26.3.1) went from 67.0 to 77.5 fps with 4 threads (#479), an RX 9070 XT (Mesa, 3.2.0 Hilltop Layer) from 30 to
+// 39 fps with 4 (#570), and an RX 7900 XTX (Mesa 26.2.7) ran the #577 tests with 4, all without device loss. AMDVLK
+// and integrated GPUs on any driver (the Steam Deck among them) stay at 0.
 static int par_threads(void) {
     if (par_mode < 0) {
-        const char *e = cfg_get("TOTK_REPLAY_THREADS");
+        const char *e = cfg_get("DKB_REPLAY_THREADS");
         uint32_t cpus = plat_cpu_usable();
-        par_mode = e && *e ? atoi(e) : vk_caps.amd && !vk_caps.amd_slices ? 0 : cpus >= 12 ? 6 : cpus >= 8 ? 4 : cpus >= 4 ? 3 : 0;
+        par_mode = e && *e ? atoi(e) : vk_caps.amd && !vk_caps.amd_slices ? 0 : cpus >= 12 ? 6 : cpus >= 6 ? 4 : cpus >= 4 ? 3 : 0;
         if (par_mode < 0) par_mode = 0;
         if (par_mode) rt_log("vk: passes of %d or more draws are recorded in slices of up to %d draws into secondary command buffers "
-                             "(TOTK_REPLAY_THREADS=%d%s: recorded by that many threads)", PAR_MIN_DRAWS, PAR_SLICE_DRAWS, par_mode,
+                             "(DKB_REPLAY_THREADS=%d%s: recorded by that many threads)", PAR_MIN_DRAWS, PAR_SLICE_DRAWS, par_mode,
                              e && *e ? "" : ", the default");
     }
     return par_mode;
@@ -2051,10 +2282,11 @@ static int par_start(VkExec *ex) {
     // (par_take), and the slices only read the jitter.
     if (vk_dump_armed) {   // the dump follows draws one by one, on one thread
         static int told;
-        if (!told++) rt_log("vk: TOTK_DUMP is armed: passes are not sliced while it dumps");
+        if (!told++) rt_log("vk: DKB_DUMP is armed: passes are not sliced while it dumps");
         return pass_why = PAR_WHY_DUMP, 0;
     }
     resolve_rt(ex);
+    if (ex->skip_shadow) return pass_why = PAR_WHY_NOATT, 0;   // a pass left out is not sliced
     uint64_t sig = par_sig(ex);
     ParHist *e = par_find(sig, 0);
     if (!e) return pass_why = PAR_WHY_NEW, par_no[0]++, 0;
@@ -2099,19 +2331,23 @@ static int par_start(VkExec *ex) {
         if (!PC.ops || !PC.snap) rt_fatal("vk: out of memory");
     }
     if (par_mode > 1 && par_nworkers < par_mode - 1) {
-        uint64_t ph = perf_ph_begin_cpu();   // TOTK_TRACE=perf: a part of the replay (perf.c ph_frame)
+        uint64_t ph = perf_ph_begin_cpu();   // DKB_TRACE=perf: a part of the replay (perf.c ph_frame)
         par_start_workers();
         perf_ph_end(PERF_PH_SLICE_START, ph);
     }
     par_room(ex);
     PC.s0 = PC.nslices;
     PC.upd = (int)(par_pass_seq++ % VK_EXEC_UPD_SNAPS);
+    par_pass_take(&par_pass[PC.upd], ex);
     par_usd[PC.upd] = vk_usnap_drops();   // the uniform copies as of the pass's start (vk_usnap_view)
+    par_ttb[PC.upd] = vk_texture_takebacks();   // non-waiting render-target takebacks before this pass (vk_texture_view)
+    vk_dlss_jitter_take(ex->depth.image, &par_jit[PC.upd]);   // its draws' jitter, before the evaluation moves it
     vk_exec_draw_slices_begin(par_nworkers + 1, PC.upd);   // the pass's slices read the inline uniform updates noted so far
     vk_exec_draw_twins_snap(ex, PC.upd, twins);            // and the depth twins copied above
     uint32_t *x = par_expect(par_piece_key(sig, 0), 0);
     PC.expect = (int)(x && *x ? *x : e->draws);
     PC.on = 1, PC.sig = sig, PC.draws = 0, PC.twin = known;
+    PC.dlss_done = 0, PC.inline_binds = (uint8_t)vk_exec_draw_inline_ok(ex);
     PC.slice_size = PC.slice_draws = par_size();   // the first draw starts a slice
     par_t0 = kern_now_ns();
     par_wake_workers();   // they spin while the pass is collected
@@ -2141,13 +2377,120 @@ static int par_size(void) {
     return size < PAR_SLICE_MIN ? PAR_SLICE_MIN : size > PAR_SLICE_DRAWS ? PAR_SLICE_DRAWS : size;
 }
 
-// TOTK_PAR_INDIRECT (on by default): indexed indirect draws are collected into slices like the others. 0: the first
+// DKB_PAR_INDIRECT (on by default): indexed indirect draws are collected into slices like the others. 0: the first
 // one ends the collection, and the rest of its pass is recorded on the replay thread, as before; ab alternates the two
 // with the A/B blocks. Read on the replay thread only (par_take).
 static int par_indirect(void) {
     static int mode = -1;
     if (mode < 0) mode = rt_knob("PAR_INDIRECT", "1");
     return RT_KNOB_ON(mode);
+}
+
+// Inline bind handler during slice collection (par_take): avoids cross-TU vk_exec_op_draw calls on the collecting walk.
+// Out-of-range binds fall back to vk_exec_op_draw so its one-shot warnings run unchanged; ex->tex_serial, bind_gen and
+// ssbo_serial are bumped once when collection ends (par_flush).
+static inline void par_bind_op(VkExec *ex, uint32_t op, const void *a) {
+    switch (op) {
+    case OP_BIND_PROGRAM: {
+        const p_bind_program *b = a;
+        ex->prog = b->prog, ex->prog_stages = b->stages;
+        return;
+    }
+    case OP_BIND_STATE: {
+        const p_bind_state *b = a;
+        blend_st bs;
+        switch (b->kind) {
+        case 0:
+            memcpy(&bs, b->bytes, sizeof bs);
+            if (bs.target < 8) ex->pipe.blend[bs.target] = bs;
+            return;
+        case 1: memcpy(&ex->pipe.color, b->bytes, sizeof ex->pipe.color); return;
+        case 2: memcpy(&ex->pipe.chmask, b->bytes, sizeof ex->pipe.chmask); return;
+        case 3: memcpy(&ex->pipe.ms, b->bytes, sizeof ex->pipe.ms); return;
+        case 4: memcpy(&ex->pipe.poly, b->bytes, sizeof ex->pipe.poly); return;
+        case 5: memcpy(&ex->pipe.ds, b->bytes, sizeof ex->pipe.ds); return;
+        case 6: memcpy(&ex->point_size, b->bytes, sizeof ex->point_size); return;
+        case 7: memcpy(&ex->pipe.alpha_ref, b->bytes, sizeof ex->pipe.alpha_ref); return;
+        }
+        return;
+    }
+    case OP_BIND_VATTR: {
+        const p_bind_vattr *b = a;
+        if (b->first < 0 || b->n < 0 || b->first + b->n > 16) return;
+        memset(ex->pipe.vattr, 0, sizeof ex->pipe.vattr);
+        memcpy(&ex->pipe.vattr[b->first], b->st, sizeof(uint32_t) * (size_t)b->n);
+        return;
+    }
+    case OP_BIND_VSTREAM: {
+        const p_bind_vstream *b = a;
+        if (b->first < 0 || b->n < 0 || b->first + b->n > 16) return;
+        memset(ex->pipe.vstream, 0, sizeof ex->pipe.vstream);
+        memcpy(&ex->pipe.vstream[b->first], b->st, sizeof(vs_st) * (size_t)b->n);
+        return;
+    }
+    case OP_BIND_VBUF: {
+        const p_bind_vbuf *b = a;
+        if (b->first < 0 || b->n < 0 || b->first + b->n > 16) return;
+        memcpy(&ex->vbuf[b->first], b->r, sizeof(NVNbufferRange) * (size_t)b->n);
+        if (b->first + b->n > ex->vbuf_hi) ex->vbuf_hi = (uint8_t)(b->first + b->n);
+        return;
+    }
+    case OP_BIND_UBO: {
+        const p_bind_buf *b = a;
+        if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 18) {
+            ex->ubo[b->stage][b->index] = *b;
+            if (b->stage < 3 && b->index + 1 > ex->ubo_hi[b->stage]) ex->ubo_hi[b->stage] = (uint8_t)(b->index + 1);
+        }
+        return;
+    }
+    case OP_BIND_SSBO: {
+        const p_bind_buf *b = a;
+        if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16) {
+            ex->ssbo[b->stage][b->index] = *b;
+            if (b->stage < 3 && b->index + 1 > ex->ssbo_hi[b->stage]) ex->ssbo_hi[b->stage] = (uint8_t)(b->index + 1);
+            return;
+        }
+        break;
+    }
+    case OP_BIND_TEX: {
+        const p_bind_handles *b = a;
+        if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->n >= 0 && b->n <= 32 && b->first + b->n <= 128) {
+            memcpy(&ex->tex[b->stage][b->first], b->h, sizeof(uint64_t) * (size_t)b->n);
+            if (b->stage < 3 && b->first + b->n > ex->tex_hi[b->stage]) ex->tex_hi[b->stage] = (uint8_t)(b->first + b->n);
+            return;
+        }
+        break;
+    }
+    case OP_BIND_SAMP: {
+        const p_bind_handles *b = a;
+        if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->n >= 0 && b->n <= 32 && b->first + b->n <= 128) {
+            memcpy(&ex->samp[b->stage][b->first], b->h, sizeof(uint64_t) * (size_t)b->n);
+            if (b->stage < 3 && b->first + b->n > ex->samp_hi[b->stage]) ex->samp_hi[b->stage] = (uint8_t)(b->first + b->n);
+            return;
+        }
+        break;
+    }
+    case OP_BIND_IMG: {
+        const p_bind_handles *b = a;
+        if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->n >= 0 && b->n <= 32 && b->first + b->n <= 32) {
+            memcpy(&ex->img[b->stage][b->first], b->h, sizeof(uint64_t) * (size_t)b->n);
+            if (b->stage < 3 && b->first + b->n > ex->img_hi[b->stage]) ex->img_hi[b->stage] = (uint8_t)(b->first + b->n);
+            return;
+        }
+        break;
+    }
+    case OP_PUSH_CONST: {
+        const p_push_const *p = a;
+        if (p->table >= 0 && p->table < NVN2_ROOT_TABLES && (p->compute || p->table == 0)) {
+            int k = p->compute != 0, w0 = p->offset / 4, n = p->bytes / 4;
+            memcpy(&ex->push[k][p->table][w0], p->w, 4 * (size_t)n);
+            ex->push_set[k][p->table] |= (n >= 64 ? ~0ull : ((1ull << n) - 1)) << w0;
+            return;
+        }
+        break;
+    }
+    }
+    vk_exec_op_draw(ex, op, a);
 }
 
 static int par_take(VkExec *ex, const op_hdr *h, const void *a) {
@@ -2165,13 +2508,14 @@ static int par_take(VkExec *ex, const op_hdr *h, const void *a) {
         break;
     case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF:
     case OP_BIND_UBO: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_PUSH_CONST:
-        vk_exec_op_draw(ex, h->op, a);   // binds only change ex
+        if (PC.inline_binds) par_bind_op(ex, h->op, a);
+        else vk_exec_op_draw(ex, h->op, a);   // binds only change ex
         break;
     // Indirect draws too: the GPU reads their arguments when the secondaries run, in the pass's order, as it would from
     // the primary. A dispatch or copy that wrote them came before the pass, whose opening on the primary records a full
     // barrier (vk_exec_pass_begin, barrier_to); a barrier inside the pass ends the collection. Before they were taken,
     // the first one ended the collection and the rest of its pass was recorded on this thread: in Canyon Layer about
-    // 1,900 draws a frame, 92% of them indirect, at 2.1 us each (DKB_DRAW_PROFILE, 6 threads). TOTK_PAR_INDIRECT=0
+    // 1,900 draws a frame, 92% of them indirect, at 2.1 us each (DKB_DRAW_PROFILE, 6 threads). DKB_PAR_INDIRECT=0
     // (par_indirect) brings that back.
     case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND:
         if (h->op == OP_DRAW_IDX_IND && !par_indirect()) return 0;
@@ -2179,7 +2523,7 @@ static int par_take(VkExec *ex, const op_hdr *h, const void *a) {
             // A new slice starts at this draw, from ex as it is now; the one before is complete and goes to the workers.
             if (PC.nslices > PC.s0) par_publish();
             int i = PC.nslices++;
-            PC.snap[i] = *ex;
+            par_snap_take(&PC.snap[i], ex);
             PC.start[i] = PC.nops;
             PC.soq[i] = (uint8_t)PC.oq, PC.soqf[i] = PC.oq_flags, PC.supd[i] = (uint8_t)PC.upd;
             PC.snote[i] = (uint8_t)vk_sync_noting();
@@ -2194,7 +2538,8 @@ static int par_take(VkExec *ex, const op_hdr *h, const void *a) {
         // DLSS takes the scene's depth and camera from the first scene draw of a pass, in draw order. The slices are
         // recorded at once, so the collection notes it here from ex, which has the draw's targets and binds: a draw
         // the slice later skips (a pipeline still building) may note it, with the same targets and camera.
-        if (ex->depth.image && vk_temporal_wanted()) vk_dlss_scene_draw(ex);
+        if (!PC.dlss_done && ex->depth.image && vk_temporal_wanted())
+            PC.dlss_done = (uint8_t)vk_dlss_scene_draw(ex);
         break;
     default:
         return 0;
@@ -2210,7 +2555,7 @@ typedef struct {
     int recorded, hazard;
     ViewEnt *views;      // views the slice made (freed with the submission)
     int nviews;
-    VkSyncNote *note;    // what the slice drew, for TOTK_PERF_SLOW_GPU_MS (par_notes), NULL when its part is untimed
+    VkSyncNote *note;    // what the slice drew, for DKB_PERF_SLOW_GPU_MS (par_notes), NULL when its part is untimed
     int ntw;             // the texture ids its draws needed a depth twin of that the pass had none of (par_tw)
     uint32_t tw[PAR_TWINS];
 } ParOut;
@@ -2218,7 +2563,7 @@ typedef struct {
 static ParOut par_out[PAR_MAX_SLICES];
 
 // Records slice i into a secondary command buffer of pp, from the slice's copy of the replay state, into w.
-static void par_rec_note(int worker, int i, uint64_t ns) {   // TOTK_TRACE=perf: who recorded slice i, and how long
+static void par_rec_note(int worker, int i, uint64_t ns) {   // DKB_TRACE=perf: who recorded slice i, and how long
     int end = PC.end[i], draws = 0;
     for (int k = PC.start[i]; k < end; k++) draws += par_run_op(PC.ops[k]->op) == 2;
     plat_add64(&par_rec[worker][0], 1), plat_add64(&par_rec[worker][1], draws), plat_add64(&par_rec[worker][2], (int64_t)ns);
@@ -2234,31 +2579,40 @@ static void par_rec_note(int worker, int i, uint64_t ns) {   // TOTK_TRACE=perf:
 
 static void par_record(int i, ParPool *pp, VkExec *w, struct DrawCtx *dc) {
     VkCommandBuffer cb = par_secondary(pp);
-    par_begin_secondary(&PC.snap[i], cb, PC.soq[i], PC.soqf[i]);
-    *w = PC.snap[i];
+    const ParPassSnap *ps = &par_pass[PC.supd[i]];
+    par_begin_secondary(ps, cb, PC.soq[i], PC.soqf[i]);
+    par_pass_load(w, ps);
+    par_snap_load(w, &PC.snap[i]);
     w->draw = dc;   // this thread's slice context: vk_exec_op_draw takes the helpers' copy of the translator
     w->cb = cb, w->recorded = 0, w->dirty = VK_EXEC_DIRTY_ALL;
     // Feedback targets: what earlier slices wrote is not known here, so every attachment counts as written and the
     // slice's first draw that samples one records its by-region barrier (vk_exec_draw.c feedback_barrier).
     w->fb_dirty = 0x1ff;
     w->views = NULL, w->nviews = 0, w->cap_views = 0;   // the slice's own; merged into the primary's after
+    w->barrier_at = w->cs_tail = w->cs_barrier_at = -1, w->game_barrier = 0;
+    w->fb_fs = NULL, w->fb_serial = w->fb_pass = w->fb_sampled = 0, w->tex_serial = 0, w->fs_tex_serial = 0, w->pipe_serial = 0;
     vk_exec_draw_rebase(w);   // the context's memos and bindings were made from another slice's copy of the state
     vk_exec_draw_slice_view(dc, PC.supd[i]);
     vk_usnap_view(par_usd[PC.supd[i]] + 1);   // the drops made before the pass began
+    vk_texture_view(par_ttb[PC.supd[i]] + 1);   // hide non-waiting takebacks made after the pass began
+    vk_dlss_jitter_view(&par_jit[PC.supd[i]]);   // the jitter as of the pass's start (vk_dlss.c vk_dlss_jitter_take)
     par_slice = 1, par_hazard = 0, par_ntw = 0;
     VkSyncNote *note = vk_sync_slice_note_begin(PC.snote[i]);   // not the part's note, which the replay keeps writing
     vk_mem_count_quiet(1), vk_usnap_quiet(1);
     uint32_t tag = vk_mem_wb_tag(PC.stag[i]);
-    int merge = vk_exec_draw_merge_on();   // TOTK_DRAW_MERGE: runs of draws that differ only in c4 go as instances
+    int merge = vk_exec_draw_merge_on();   // DKB_DRAW_MERGE: runs of draws that differ only in c4 go as instances
+    const op_hdr **const ops = PC.ops;
     for (int k = PC.start[i], end = PC.end[i]; k < end; k++) {
-        int draws, used = merge && PC.ops[k]->op == OP_DRAW_IDX ? vk_exec_draw_merge(w, PC.ops + k, end - k, &draws) : 0;
+        if (k + 4 < end) __builtin_prefetch(ops[k + 4], 0, 0);
+        int draws, used = merge && ops[k]->op == OP_DRAW_IDX ? vk_exec_draw_merge(w, ops + k, end - k, &draws) : 0;
         if (used) k += used - 1;   // the collection counted the run's draws (par_take)
-        else par_op(w, PC.ops[k]->op, nvn_op_payload(PC.ops[k]));
+        else par_op(w, ops[k]->op, nvn_op_payload(ops[k]));
     }
     vk_mem_wb_tag(tag);
     par_slice = 0;
     vk_sync_slice_note_end();
-    vk_mem_count_quiet(0), vk_usnap_quiet(0), vk_usnap_view(0);
+    vk_mem_count_quiet(0), vk_usnap_quiet(0), vk_usnap_view(0), vk_texture_view(0);
+    vk_dlss_jitter_view(NULL);
     if (vkEndCommandBuffer(cb) != VK_SUCCESS) rt_fatal("vk: secondary command buffer end failed");
     par_out[i] = (ParOut){{pp, cb}, w->fb_dirty, w->recorded, par_hazard, w->views, w->nviews, note, par_ntw};
     memcpy(par_out[i].tw, par_tw, sizeof par_tw);
@@ -2290,8 +2644,8 @@ static VkExec par_main_w;
 static void par_publish(void) {   // the last slice made is complete
     plat_mutex_lock(&pw_lock);
     PC.end[PC.nslices - 1] = PC.nops;
-    pw_pub = PC.nslices;
-    if (par_nworkers) plat_cond_broadcast(&pw_go);
+    __atomic_store_n(&pw_pub, PC.nslices, __ATOMIC_RELEASE);
+    if (par_nworkers && !__atomic_load_n(&pw_active, __ATOMIC_RELAXED)) plat_cond_broadcast(&pw_go);
     plat_mutex_unlock(&pw_lock);
 }
 
@@ -2335,7 +2689,7 @@ static void par_worker(void *arg) {
         int i = pw_next++;
         plat_mutex_unlock(&pw_lock);
         uint64_t t = kern_now_ns();
-        int ph = perf_ph_worker_begin();   // TOTK_TRACE=perf: the workers' parts (perf.c ph_frame)
+        int ph = perf_ph_worker_begin();   // DKB_TRACE=perf: the workers' parts (perf.c ph_frame)
         par_record(i, &pw->pp, &pw->w, dc);
         perf_ph_worker_end(ph);
         par_rec_note(1, i, kern_now_ns() - t);
@@ -2376,9 +2730,9 @@ static void par_hazards(int hazard, uint64_t sig);
 static void par_notes(int s0, int s1, int front);
 
 static void par_flush(VkExec *ex) {
-    if (!ex) {   // TOTK_TRACE=perf (record_impl): what was sliced since the last line
+    if (!ex) {   // DKB_TRACE=perf (record_impl): what was sliced since the last line
         rt_log("perf: dispatches after compute work alone: %llu with a barrier of the game before them, %llu without one; "
-               "%llu recorded with no barrier (TOTK_CS_BARRIER=game)",
+               "%llu recorded with no barrier (DKB_CS_BARRIER=game)",
                (unsigned long long)cs_after_game, (unsigned long long)cs_after_none, (unsigned long long)cs_skipped);
         cs_after_game = cs_after_none = cs_skipped = 0;
         if (par_mode > 0)
@@ -2430,6 +2784,8 @@ static void par_flush(VkExec *ex) {
     }
     if (!PC.on) return;
     PC.on = 0;
+    ex->tex_serial++, ex->fs_tex_serial++, ex->pipe_serial++;
+    vk_exec_draw_binds_dirty(ex);
     par_passes++, par_slices += (uint64_t)PC.nslices, par_sliced_draws += (uint64_t)PC.draws;
     uint64_t t1 = kern_now_ns();
     par_t_collect += t1 - par_t0;
@@ -2461,10 +2817,10 @@ static void par_flush(VkExec *ex) {
     par_hazards(hazard, PC.sig);
 }
 
-// ---- a pass end that does not wait for its slices (TOTK_PAR_DEFER)
+// ---- a pass end that does not wait for its slices (DKB_PAR_DEFER)
 // Waiting for the slices at the end of a sliced pass, the submitting thread recorded the slices left over itself and
 // then waited for the workers: about 2.4 ms of a 10.7 ms frame on the route's Lake Level (3.2.0, 4 threads), on the
-// frame's critical path. With TOTK_PAR_DEFER (on by default; 0 waits as before) the pass end is held back instead: its calls (the query end, the end of
+// frame's critical path. With DKB_PAR_DEFER (on by default; 0 waits as before) the pass end is held back instead: its calls (the query end, the end of
 // rendering, the BC stand-ins' copies) are captured (vk_rec.c rec_capture_begin), the part that holds the pass is left
 // open (vk_sync_split_defer), and the walk goes on in a new part while the workers record. par_settle waits for them
 // later, makes vkCmdExecuteCommands and the captured calls into the open part, and submits it ahead of the new one.
@@ -2492,14 +2848,14 @@ static void par_flush(VkExec *ex) {
 static int par_defer_ok(const VkExec *ex) {
     if (par_defer_mode < 0) {
         par_defer_mode = rt_knob("PAR_DEFER", "1");
-        rt_log("vk: the end of a sliced pass %s for its slices (TOTK_PAR_DEFER=%s)",
+        rt_log("vk: the end of a sliced pass %s for its slices (DKB_PAR_DEFER=%s)",
                par_defer_mode == 2 ? "does not wait in the B blocks" : par_defer_mode ? "does not wait" : "waits",
                par_defer_mode == 2 ? "ab" : par_defer_mode ? "1" : "0");
     }
-    // The pass end's calls are captured as packets: from the recorder's part, or, without the recorder (TOTK_VK_RECORDER=0,
+    // The pass end's calls are captured as packets: from the recorder's part, or, without the recorder (DKB_VK_RECORDER=0,
     // the default on AMD's proprietary driver), from the part this thread records itself (rec_capture_alone), which it
     // then also makes them into and ends (vk_sync_split_finish). A split leaves the part open; the replay thread of the
-    // TOTK_REPLAY_PAR check keeps everything in one command buffer. par_room left a place in PDQ before the pass was
+    // DKB_REPLAY_PAR check keeps everything in one command buffer. par_room left a place in PDQ before the pass was
     // collected.
     return RT_KNOB_ON(par_defer_mode) && !par_no_defer && PC.nslices > PC.s0 && par_nworkers && ex == &X && !par_no_split &&
            split_n > 0 && !vk_dump_armed && pd_n < PAR_DEFER_DEPTH && (rec_owns(ex->cb) || rec_capture_alone(ex->cb)) &&
@@ -2552,7 +2908,7 @@ static void par_defer(VkExec *ex) {
     }
     d->cap_hi = rec_capture_end();
     vk_mem_wb_tag(++wb_tag_walk);   // the walk's writes from here on are in later parts
-    ex->cb = vk_sync_split_defer();
+    ex->cb = vk_sync_split_defer(d->tag);
     part_start = ex->recorded;
     part_t0 = kern_now_ns();
     split_draws = 0;
@@ -2634,12 +2990,12 @@ static void par_settle_all(VkExec *ex) {
 // new batch when nothing is held (no slice is being recorded then).
 static void par_room(VkExec *ex) {
     static int depth;
-    // TOTK_PAR_DEFER_DEPTH: pass ends held at most (1 to PAR_DEFER_DEPTH), 2 by default. Within one run (TOTK_AB), the
+    // DKB_PAR_DEFER_DEPTH: pass ends held at most (1 to PAR_DEFER_DEPTH), 2 by default. Within one run (DKB_AB), the
     // route's Lake Level took 7.8% less time a frame with the pass ends held at 2 and 6 to 8% at 4; the Hilltop Layer of
     // Surf Hills (3.2.0, 28,500 draws a frame) 0.7% less at 2 but 9 to 10% more at 4, where the GPU got the frame's
     // work too late for the replay's gain (its wait for the GPU went from 4.1 to 6.1 ms a frame).
     if (!depth) {
-        const char *e = cfg_get("TOTK_PAR_DEFER_DEPTH");
+        const char *e = cfg_get("DKB_PAR_DEFER_DEPTH");
         depth = e && *e ? atoi(e) : 2;
         if (depth < 1 || depth > PAR_DEFER_DEPTH) depth = 2;
     }
@@ -2670,7 +3026,7 @@ static void par_wait_range(int s0, int s1, uint64_t t1) {
         plat_mutex_lock(&pw_lock);
         par_slice_done(i);
     }
-    uint64_t ph = perf_ph_begin();   // TOTK_TRACE=perf: a part of the replay (perf.c ph_frame)
+    uint64_t ph = perf_ph_begin();   // DKB_TRACE=perf: a part of the replay (perf.c ph_frame)
     uint64_t t2 = kern_now_ns();
     while (!par_range_done(s0, s1)) plat_cond_wait(&pw_idle, &pw_lock);
     uint64_t t3 = kern_now_ns();
@@ -2759,12 +3115,12 @@ static void par_hazards(int hazard, uint64_t sig) {
                PAR_BAN_AFTER);
 }
 
-// TOTK_DRAW_MERGE in a pass that is not sliced: the run of draws at *hp, when vk_exec_draw_merge replays it, with the
+// DKB_DRAW_MERGE in a pass that is not sliced: the run of draws at *hp, when vk_exec_draw_merge replays it, with the
 // walk's counts of its draws; *hp then is the op after it. Only in a pass par_start has looked at, so that no draw of
 // the run would have started a sliced pass, and without helper parts or their comparison, whose ranges are counted
 // in draws (par_watch). The ops looked at are those the run can hold: indexed draws and uniform block binds, up to the
 // first draw whose arguments differ from the first one's, which ends any run. A run also ends at an OP_CALL record and at the end of a
-// called recording (TOTK_CALL_REF), so identical draws in two called recordings are not merged into one run. Without that bound, a stretch of
+// called recording (DKB_CALL_REF), so identical draws in two called recordings are not merged into one run. Without that bound, a stretch of
 // different draws with only uniform binds between them would be gathered again from each of its draws.
 #define MERGE_OPS 2048
 static int merge_walk(VkExec *ex, const op_hdr **hp) {
@@ -2796,7 +3152,7 @@ static int merge_walk(VkExec *ex, const op_hdr **hp) {
 // submission's later command buffers, and stops after LOOKAHEAD_DRAWS draws, LOOKAHEAD_OPS ops or LOOKAHEAD_NS (the
 // replay waits meanwhile, and a stage not translated yet is read from the disk cache); it looks again once
 // the replay passed the draws it covered. A render target change sets the formats of the key from the textures and
-// views, as resolve_rt would derive them for a plain colour or depth target (la_set_rt). TOTK_LOOKAHEAD=0 turns it off.
+// views, as resolve_rt would derive them for a plain colour or depth target (la_set_rt). DKB_LOOKAHEAD=0 turns it off.
 #define LOOKAHEAD_DRAWS 256
 #define LOOKAHEAD_OPS 16384
 #define LOOKAHEAD_NS 20000000   // only a one-shot wait looks ahead, and it waits 60-90 ms for its own cold build: 3 ms
@@ -2818,6 +3174,7 @@ static void la_set_rt(VkExec *s, const p_set_rt *r) {
     s->pipe.depth_fmt = r->depth ? r->depth->d.format : 0;
     if (r->depth && !samples) samples = r->depth->d.samples;
     s->pipe.samples = (uint8_t)(samples > 1 ? samples : 1);
+    s->pipe_serial++;
     s->rt = *r, s->rt_resolved = 0;
 }
 
@@ -2870,6 +3227,342 @@ void vk_exec_lookahead(VkExec *ex) {
     }
 }
 
+static void walk(VkExec *ex, const op_hdr *h, int depth);
+static _Thread_local int par_skip_start;   // stop op after a mid-OP_CALL flush in par_collect_walk: replay it unsliced, as walk() does
+
+// DKB_PAR_COLLECT_WALK (on by default): iterative single-switch collection loop (par_collect_walk) handles OP_BEGIN,
+// OP_JUMP, OP_CALL and binds without recursing walk() on every call. 0 falls back to walk() + par_take() for bisecting;
+// ab alternates the two with the A/B blocks. Read on the replay thread only.
+static int par_collect_walk_on(void) {
+    static int mode = -1;
+    if (mode < 0) mode = rt_knob("PAR_COLLECT_WALK", "1");
+    return RT_KNOB_ON(mode);
+}
+
+static inline void apply_vattr_inline(uint32_t dst[16], const p_bind_vattr *b) {
+    if (b->first == 0 && b->n == 16) {
+        memcpy(dst, b->st, sizeof(uint32_t) * 16u);
+    } else {
+        memset(dst, 0, sizeof(uint32_t) * 16u);
+        if (b->n) memcpy(&dst[b->first], b->st, sizeof(uint32_t) * (size_t)b->n);
+    }
+}
+
+static inline void apply_vstream_inline(vs_st dst[16], const p_bind_vstream *b) {
+    if (b->first == 0 && b->n == 16) {
+        memcpy(dst, b->st, sizeof(vs_st) * 16u);
+    } else {
+        memset(dst, 0, sizeof(vs_st) * 16u);
+        if (b->n) memcpy(&dst[b->first], b->st, sizeof(vs_st) * (size_t)b->n);
+    }
+}
+
+// Iterative single-switch collection loop while PC.on && !P.next (DKB_PAR_COLLECT_WALK, default 1): handles OP_BEGIN,
+// OP_JUMP and OP_CALL in-loop using a local return stack instead of recursing walk() on every call, fuses hot bind ops
+// directly into one switch, keeps collection counters in registers, defers full-replacement OP_BIND_VATTR/OP_BIND_VSTREAM
+// by pointer until slice boundary or exit, avoids variable-length memcpy calls for common counts, and prefetches
+// sibling OP_CALL targets 6 ops ahead. Returns the op at which collection stopped (at d0: *resumed = 0, PC.on == 1 if
+// OP_END else flushed; when stopped mid-OP_CALL with depth > d0: flushes, unwinds remaining callee ops via walk(), and
+// returns the next op at d0 with *resumed = 1).
+static const op_hdr *par_collect_walk(VkExec *ex, const op_hdr *h, int d0, int *resumed) {
+    int depth = d0, nops = PC.nops;
+    int slice_draws = PC.slice_draws, slice_size = PC.slice_size, draws = PC.draws;
+    uint8_t dlss_done = PC.dlss_done;
+    const uint8_t inline_binds = PC.inline_binds;
+    const op_hdr **const ops = PC.ops;
+    const p_bind_vattr *last_vattr = NULL;
+    const p_bind_vstream *last_vstream = NULL;
+    const op_hdr *ret[CALL_DEPTH];
+    const op_hdr *pf[CALL_DEPTH];
+    pf[d0] = NULL;
+    for (;;) {
+        uint32_t sz = h->size, op = h->op;
+        if (__builtin_expect(sz < sizeof *h || (sz & 7) || op >= OP_COUNT_, 0))
+            rt_fatal("vk: corrupt command record at %p: op %u size %u", (const void *)h, op, sz);
+        const void *a = (const uint8_t *)h + sizeof *h;
+        switch (op) {
+        case OP_BEGIN:
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        case OP_JUMP:
+            pf[depth] = NULL;
+            h = (const op_hdr *)(uintptr_t)((const p_jump *)a)->target;
+            continue;
+        case OP_CALL: {
+            if (__builtin_expect(depth >= CALL_DEPTH, 0)) rt_fatal("vk: command buffer calls nested deeper than %d", CALL_DEPTH);
+            const op_hdr *next = (const op_hdr *)((const uint8_t *)h + sz);
+            // Prefetch consecutive sibling OP_CALL targets up to 6 ops ahead in this recording buffer.
+            const op_hdr *q = pf[depth];
+            if (!q || q < next) {
+                q = next;
+                for (int k = 0; k < 6 && q->op == OP_CALL && q->size >= sizeof *q + sizeof(p_jump); k++) {
+                    uint64_t t = ((const p_jump *)((const uint8_t *)q + sizeof *q))->target;
+                    if (t) __builtin_prefetch(nvn_op_first(t), 0, 0);
+                    q = (const op_hdr *)((const uint8_t *)q + q->size);
+                }
+                pf[depth] = q;
+            } else if (q->op == OP_CALL && q->size >= sizeof *q + sizeof(p_jump)) {
+                uint64_t t = ((const p_jump *)((const uint8_t *)q + sizeof *q))->target;
+                if (t) __builtin_prefetch(nvn_op_first(t), 0, 0);
+                pf[depth] = (const op_hdr *)((const uint8_t *)q + q->size);
+            }
+            ret[depth++] = next;
+            if (depth < CALL_DEPTH) pf[depth] = NULL;
+            h = nvn_op_first(((const p_jump *)a)->target);
+            continue;
+        }
+        case OP_END:
+            if (depth > d0) {
+                h = ret[--depth];
+                continue;
+            }
+            if (last_vattr) apply_vattr_inline(ex->pipe.vattr, last_vattr);
+            if (last_vstream) apply_vstream_inline(ex->pipe.vstream, last_vstream);
+            PC.nops = nops, PC.slice_draws = slice_draws, PC.slice_size = slice_size, PC.draws = draws;
+            PC.dlss_done = dlss_done;
+            if (ex == &X) walk_at = h, walk_depth = d0;
+            *resumed = 0;
+            return h;
+        case OP_SET_RT:
+            if (nops < PAR_MAX_OPS && !vk_dump_armed && !memcmp(&ex->rt, a, sizeof ex->rt)) {
+                h = (const op_hdr *)((const uint8_t *)h + sz);
+                continue;
+            }
+            goto stop;
+        case OP_WAIT_SYNC:
+            if (nops < PAR_MAX_OPS && !vk_dump_armed) {
+                h = (const op_hdr *)((const uint8_t *)h + sz);
+                continue;
+            }
+            goto stop;
+        case OP_BIND_UBO:
+            if (__builtin_expect(nops == PAR_MAX_OPS || vk_dump_armed, 0)) goto stop;
+            if (__builtin_expect(inline_binds, 1)) {
+                const p_bind_buf *b = a;
+                if (__builtin_expect((unsigned)b->stage < 6u && (unsigned)b->index < 18u, 1)) {
+                    ex->ubo[b->stage][b->index] = *b;
+                    if (b->stage < 3 && b->index + 1 > ex->ubo_hi[b->stage]) ex->ubo_hi[b->stage] = (uint8_t)(b->index + 1);
+                }
+            } else {
+                vk_exec_op_draw(ex, op, a);
+            }
+            ops[nops++] = h;
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        case OP_BIND_SSBO:
+            if (__builtin_expect(nops == PAR_MAX_OPS || vk_dump_armed, 0)) goto stop;
+            if (__builtin_expect(inline_binds, 1)) {
+                const p_bind_buf *b = a;
+                if (__builtin_expect((unsigned)b->stage < 6u && (unsigned)b->index < 16u, 1)) {
+                    ex->ssbo[b->stage][b->index] = *b;
+                    if (b->stage < 3 && b->index + 1 > ex->ssbo_hi[b->stage]) ex->ssbo_hi[b->stage] = (uint8_t)(b->index + 1);
+                } else {
+                    vk_exec_op_draw(ex, op, a);
+                }
+            } else {
+                vk_exec_op_draw(ex, op, a);
+            }
+            ops[nops++] = h;
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        case OP_BIND_TEX:
+            if (__builtin_expect(nops == PAR_MAX_OPS || vk_dump_armed, 0)) goto stop;
+            if (__builtin_expect(inline_binds, 1)) {
+                const p_bind_handles *b = a;
+                int st = b->stage, first = b->first, n = b->n;
+                if (__builtin_expect((unsigned)st < 6u && (unsigned)first <= 128u && (unsigned)n <= 32u && first + n <= 128, 1)) {
+                    uint64_t *dst = &ex->tex[st][first];
+                    const uint64_t *src = b->h;
+                    if (n == 1) dst[0] = src[0];
+                    else if (n == 2) dst[0] = src[0], dst[1] = src[1];
+                    else if (n == 3) dst[0] = src[0], dst[1] = src[1], dst[2] = src[2];
+                    else if (n == 4) dst[0] = src[0], dst[1] = src[1], dst[2] = src[2], dst[3] = src[3];
+                    else if (n > 4) memcpy(dst, src, sizeof(uint64_t) * (size_t)n);
+                    if (st < 3 && first + n > ex->tex_hi[st]) ex->tex_hi[st] = (uint8_t)(first + n);
+                } else {
+                    vk_exec_op_draw(ex, op, a);
+                }
+            } else {
+                vk_exec_op_draw(ex, op, a);
+            }
+            ops[nops++] = h;
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        case OP_BIND_SAMP:
+            if (__builtin_expect(nops == PAR_MAX_OPS || vk_dump_armed, 0)) goto stop;
+            if (__builtin_expect(inline_binds, 1)) {
+                const p_bind_handles *b = a;
+                int st = b->stage, first = b->first, n = b->n;
+                if (__builtin_expect((unsigned)st < 6u && (unsigned)first <= 128u && (unsigned)n <= 32u && first + n <= 128, 1)) {
+                    uint64_t *dst = &ex->samp[st][first];
+                    const uint64_t *src = b->h;
+                    if (n == 1) dst[0] = src[0];
+                    else if (n == 2) dst[0] = src[0], dst[1] = src[1];
+                    else if (n == 3) dst[0] = src[0], dst[1] = src[1], dst[2] = src[2];
+                    else if (n == 4) dst[0] = src[0], dst[1] = src[1], dst[2] = src[2], dst[3] = src[3];
+                    else if (n > 4) memcpy(dst, src, sizeof(uint64_t) * (size_t)n);
+                    if (st < 3 && first + n > ex->samp_hi[st]) ex->samp_hi[st] = (uint8_t)(first + n);
+                } else {
+                    vk_exec_op_draw(ex, op, a);
+                }
+            } else {
+                vk_exec_op_draw(ex, op, a);
+            }
+            ops[nops++] = h;
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        case OP_BIND_VBUF:
+            if (__builtin_expect(nops == PAR_MAX_OPS || vk_dump_armed, 0)) goto stop;
+            if (__builtin_expect(inline_binds, 1)) {
+                const p_bind_vbuf *b = a;
+                int first = b->first, n = b->n;
+                if (__builtin_expect((unsigned)first <= 16u && (unsigned)n <= 16u - (unsigned)first, 1)) {
+                    NVNbufferRange *dst = &ex->vbuf[first];
+                    const NVNbufferRange *src = b->r;
+                    if (n == 1) dst[0] = src[0];
+                    else if (n == 2) dst[0] = src[0], dst[1] = src[1];
+                    else if (n == 3) dst[0] = src[0], dst[1] = src[1], dst[2] = src[2];
+                    else if (n == 4) dst[0] = src[0], dst[1] = src[1], dst[2] = src[2], dst[3] = src[3];
+                    else if (n > 4) memcpy(dst, src, sizeof(NVNbufferRange) * (size_t)n);
+                    if (first + n > ex->vbuf_hi) ex->vbuf_hi = (uint8_t)(first + n);
+                }
+            } else {
+                vk_exec_op_draw(ex, op, a);
+            }
+            ops[nops++] = h;
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        case OP_BIND_PROGRAM:
+            if (__builtin_expect(nops == PAR_MAX_OPS || vk_dump_armed, 0)) goto stop;
+            if (__builtin_expect(inline_binds, 1)) {
+                const p_bind_program *b = a;
+                ex->prog = b->prog, ex->prog_stages = b->stages;
+            } else {
+                vk_exec_op_draw(ex, op, a);
+            }
+            ops[nops++] = h;
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        case OP_BIND_STATE:
+            if (__builtin_expect(nops == PAR_MAX_OPS || vk_dump_armed, 0)) goto stop;
+            if (__builtin_expect(inline_binds, 1)) {
+                const p_bind_state *b = a;
+                blend_st bs;
+                switch (b->kind) {
+                case 0:
+                    memcpy(&bs, b->bytes, sizeof bs);
+                    if (bs.target < 8) ex->pipe.blend[bs.target] = bs;
+                    break;
+                case 1: memcpy(&ex->pipe.color, b->bytes, sizeof ex->pipe.color); break;
+                case 2: memcpy(&ex->pipe.chmask, b->bytes, sizeof ex->pipe.chmask); break;
+                case 3: memcpy(&ex->pipe.ms, b->bytes, sizeof ex->pipe.ms); break;
+                case 4: memcpy(&ex->pipe.poly, b->bytes, sizeof ex->pipe.poly); break;
+                case 5: memcpy(&ex->pipe.ds, b->bytes, sizeof ex->pipe.ds); break;
+                case 6: memcpy(&ex->point_size, b->bytes, sizeof ex->point_size); break;
+                case 7: memcpy(&ex->pipe.alpha_ref, b->bytes, sizeof ex->pipe.alpha_ref); break;
+                }
+            } else {
+                vk_exec_op_draw(ex, op, a);
+            }
+            ops[nops++] = h;
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        case OP_BIND_VATTR:
+            if (__builtin_expect(nops == PAR_MAX_OPS || vk_dump_armed, 0)) goto stop;
+            if (__builtin_expect(inline_binds, 1)) {
+                const p_bind_vattr *b = a;
+                if (__builtin_expect((unsigned)b->first <= 16u && (unsigned)b->n <= 16u - (unsigned)b->first, 1))
+                    last_vattr = b;
+            } else {
+                vk_exec_op_draw(ex, op, a);
+            }
+            ops[nops++] = h;
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        case OP_BIND_VSTREAM:
+            if (__builtin_expect(nops == PAR_MAX_OPS || vk_dump_armed, 0)) goto stop;
+            if (__builtin_expect(inline_binds, 1)) {
+                const p_bind_vstream *b = a;
+                if (__builtin_expect((unsigned)b->first <= 16u && (unsigned)b->n <= 16u - (unsigned)b->first, 1))
+                    last_vstream = b;
+            } else {
+                vk_exec_op_draw(ex, op, a);
+            }
+            ops[nops++] = h;
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        case OP_BIND_IMG: case OP_PUSH_CONST:
+            if (__builtin_expect(nops == PAR_MAX_OPS || vk_dump_armed, 0)) goto stop;
+            if (__builtin_expect(inline_binds, 1)) par_bind_op(ex, op, a);
+            else vk_exec_op_draw(ex, op, a);
+            ops[nops++] = h;
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_STENCIL: case OP_POLY_OFFSET:
+        case OP_BLEND_COLOR: case OP_DEPTH_CLAMP: case OP_RASTER_DISCARD: case OP_PRIM_RESTART:
+        case OP_COPY_STRIDE: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL:
+            if (__builtin_expect(nops == PAR_MAX_OPS || vk_dump_armed, 0)) goto stop;
+            state_op(ex, op, a);
+            ops[nops++] = h;
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND:
+            if (__builtin_expect(nops == PAR_MAX_OPS || vk_dump_armed || (op == OP_DRAW_IDX_IND && !par_indirect()), 0)) goto stop;
+            if (__builtin_expect(slice_draws >= slice_size && PC.nslices < PAR_MAX_SLICES, 0)) {
+                if (last_vattr) apply_vattr_inline(ex->pipe.vattr, last_vattr), last_vattr = NULL;
+                if (last_vstream) apply_vstream_inline(ex->pipe.vstream, last_vstream), last_vstream = NULL;
+                PC.nops = nops, PC.draws = draws;
+                if (PC.nslices > PC.s0) par_publish();
+                int i = PC.nslices++;
+                par_snap_take(&PC.snap[i], ex);
+                PC.start[i] = nops;
+                PC.soq[i] = (uint8_t)PC.oq, PC.soqf[i] = PC.oq_flags, PC.supd[i] = (uint8_t)PC.upd;
+                PC.snote[i] = (uint8_t)vk_sync_noting();
+                PC.stag[i] = wb_tag_walk;
+                pss0[i] = (uint16_t)PC.s0;
+                __atomic_store_n(&pdone[i], 0, __ATOMIC_RELAXED);
+                slice_draws = 0;
+                slice_size = par_size();
+            }
+            slice_draws++, draws++;
+            vk_exec_frame.draws_seen++;
+            draws_total++, pass_draws++;
+            if (__builtin_expect(!dlss_done && ex->depth.image && vk_temporal_wanted(), 0))
+                dlss_done = (uint8_t)vk_dlss_scene_draw(ex);
+            ops[nops++] = h;
+            h = (const op_hdr *)((const uint8_t *)h + sz);
+            continue;
+        default:
+            goto stop;
+        }
+    }
+stop:
+    if (last_vattr) apply_vattr_inline(ex->pipe.vattr, last_vattr);
+    if (last_vstream) apply_vstream_inline(ex->pipe.vstream, last_vstream);
+    PC.nops = nops, PC.slice_draws = slice_draws, PC.slice_size = slice_size, PC.draws = draws;
+    PC.dlss_done = dlss_done;
+    par_end_op[h->op]++;
+    par_flush(ex);
+    if (depth == d0) {
+        if (ex == &X) walk_at = h, walk_depth = d0;
+        *resumed = 0;
+        return h;
+    }
+    if (ex == &X) {
+        for (int k = d0; k < depth; k++) walk_ret[k] = ret[k];
+        walk_at = h, walk_depth = depth;
+    }
+    par_skip_start = 1;
+    while (depth > d0) {
+        walk(ex, h, depth);
+        if (pd_n) par_settle_ready(ex);
+        if (split_draws >= split_n) maybe_split(ex);
+        h = ret[--depth];
+    }
+    *resumed = 1;
+    return h;
+}
+
 static void walk(VkExec *ex, const op_hdr *h, int depth) {
     for (;;) {
         while (h == P.next && !depth) h = par_step(ex, h);
@@ -2877,7 +3570,14 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
         if (h->size < sizeof *h || (h->size & 7) || h->op >= OP_COUNT_)
             rt_fatal("vk: corrupt command record at %p: op %u size %u", (const void *)h, h->op, h->size);
         const void *a = nvn_op_payload(h);
-        if (h->op != OP_END && h->op != OP_BEGIN && h->op != OP_JUMP && h->op != OP_CALL) {
+        int skip_par = par_skip_start;
+        par_skip_start = 0;
+        if (PC.on && !P.next && par_collect_walk_on() && h->op != OP_END) {
+            int res = 0;
+            h = par_collect_walk(ex, h, depth, &res);
+            if (res) continue;
+            a = nvn_op_payload(h);
+        } else if (h->op != OP_END && h->op != OP_BEGIN && h->op != OP_JUMP && h->op != OP_CALL) {
             if (PC.on) {
                 if (par_take(ex, h, a)) {
                     if (par_run_op(h->op) == 2) draws_total++, pass_draws++;
@@ -2886,13 +3586,23 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
                 }
                 par_end_op[h->op]++;
                 par_flush(ex);
-            } else if (par_run_op(h->op) == 2 && par_start(ex) && par_take(ex, h, a)) {
-                draws_total++, pass_draws++;
-                h = nvn_op_next(h);
-                continue;
+            } else if (!skip_par && par_run_op(h->op) == 2 && par_start(ex)) {
+                if (!P.next && par_collect_walk_on()) {
+                    int res = 0;
+                    h = par_collect_walk(ex, h, depth, &res);
+                    if (res) continue;
+                    a = nvn_op_payload(h);
+                } else if (par_take(ex, h, a)) {
+                    draws_total++, pass_draws++;
+                    h = nvn_op_next(h);
+                    continue;
+                } else {
+                    par_end_op[h->op]++;
+                    par_flush(ex);
+                }
             }
         }
-        if (ex == &X && !ex->in_pass)   // TOTK_PASS_GPU: the GPU work of ops outside passes, by op
+        if (ex == &X && !ex->in_pass)   // DKB_PASS_GPU: the GPU work of ops outside passes, by op
             switch (h->op) {
             case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_DISPATCH: case OP_DISPATCH_IND: case OP_COPY_B2B: case OP_COPY_B2T:
             case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_TEX: case OP_CLEAR_BUF:
@@ -2914,6 +3624,10 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
         case OP_BARRIER: vk_exec_barrier_cs(ex), ex->game_barrier = 1; break;   // between dispatches, a compute barrier
         case OP_WAIT_SYNC: break;   // submit preparation waited before any replay/snapshot; source may be gone
         case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH: case OP_UPDATE_UB: case OP_DRAW_IDX_IND: case OP_DISPATCH_IND:
+            if ((pass_rates_init(), pass_rates.on) && h->op != OP_DISPATCH && h->op != OP_DISPATCH_IND && h->op != OP_UPDATE_UB) {
+                resolve_rt(ex);
+                if (ex->skip_shadow) break;   // a pass left out this frame: its draws are not counted or recorded
+            }
             if (h->op == OP_DRAW_IDX && merge_walk(ex, &h)) continue;
             if (h->op == OP_DRAW || h->op == OP_DRAW_IDX || h->op == OP_DRAW_IDX_IND) {
                 vk_exec_frame.draws_seen++, split_draws++;
@@ -2967,17 +3681,23 @@ static int record_impl(VkCommandBuffer cb, const uint64_t *handles, int n, uint6
     npiece = 0;   // par_piece_key counts the pieces of each target set per submission
     x_here = 1;
     int memory = n || work;
-    if (memory) vk_mem_mirror_begin(), vk_usnap_begin(handles, n, fence);
+    if (memory) {
+        wb_tag_walk = 0;
+        vk_mem_wb_tag(0);
+        vk_usnap_cpu_reads(n && vk_exec_draw_merge_on());
+        vk_mem_mirror_begin();
+        vk_usnap_begin(handles, n, fence);
+    }
     P.next = NULL;
     if (work) work(ex, context);
     else {
         // Shadow storage notes every GPU write at record time, in order: no helper there.
         // Sliced passes and helper runs both record a submission's draws on other threads, from other copies of the
-        // draw path's state: with TOTK_REPLAY_THREADS set, the helpers of TOTK_REPLAY_PAR take no run.
+        // draw path's state: with DKB_REPLAY_THREADS set, the helpers of DKB_REPLAY_PAR take no run.
         int par = vk_spec_on() && !vk_mem_shadow_on() && !par_threads();
         if (vk_spec_on() && par_mode > 0) {
             static int told;
-            if (!told++) rt_log("vk: passes are recorded on several threads (TOTK_REPLAY_THREADS): the helper threads of TOTK_REPLAY_PAR take no run");
+            if (!told++) rt_log("vk: passes are recorded on several threads (DKB_REPLAY_THREADS): the helper threads of DKB_REPLAY_PAR take no run");
         }
         P.rec += par;
         for (int i = 0; i < n; i++) {
@@ -3000,7 +3720,7 @@ static int record_impl(VkCommandBuffer cb, const uint64_t *handles, int n, uint6
     x_here = 0;
     if (ex->recorded) vk_exec_barrier(ex);   // later submissions see this one's writes
     if (memory) {   // VRAM mirror bytes the GPU wrote go back to guest memory
-        uint64_t ph = perf_ph_begin_cpu();   // TOTK_TRACE=perf: a part of the replay (perf.c ph_frame)
+        uint64_t ph = perf_ph_begin_cpu();   // DKB_TRACE=perf: a part of the replay (perf.c ph_frame)
         ex->recorded += vk_mem_mirror_end(ex->cb, fence);
         perf_ph_end(PERF_PH_MIRROR_END, ph);
         vk_usnap_end(fence);

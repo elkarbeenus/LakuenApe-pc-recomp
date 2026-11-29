@@ -11,7 +11,7 @@ static int setting, set_index, scene_index, switched, scene_switched, heapdef_gr
 static int native_index = -1, native_switched, native_switches;
 static int tall_index = -1, tall_switched, host_registered;
 static unsigned settings_version;
-static const char *resolution, *scene_res, *upscaler = "fsr";
+static const char *resolution, *scene_res, *upscaler = "fsr", *dlss_mode = "auto";
 static uint8_t test_page[4096];
 
 #define CHECK(c) do { checks++; if (!(c)) { \
@@ -19,12 +19,14 @@ static uint8_t test_page[4096];
 } } while (0)
 
 int cfg_bool(const char *key) {
-    CHECK(!strcmp(key, "TOTK_ULTRAWIDE"));
+    CHECK(!strcmp(key, "DKB_ULTRAWIDE"));
     return setting;
 }
 const char *cfg_value(const char *key) {
-    CHECK(!strcmp(key, "TOTK_OUTPUT_RES") || !strcmp(key, "TOTK_SCENE_RES") || !strcmp(key, "TOTK_UPSCALER"));
-    return !strcmp(key, "TOTK_UPSCALER") ? upscaler : key[5] == 'O' ? resolution : scene_res;
+    CHECK(!strcmp(key, "DKB_OUTPUT_RES") || !strcmp(key, "DKB_SCENE_RES") || !strcmp(key, "DKB_UPSCALER") ||
+          !strcmp(key, "DKB_DLSS_MODE"));
+    if (!strcmp(key, "DKB_DLSS_MODE")) return dlss_mode;
+    return !strcmp(key, "DKB_UPSCALER") ? upscaler : key[4] == 'O' ? resolution : scene_res;
 }
 // dkb_native_aa_live reads the settings version to check the Upscaler setting again after a change.
 unsigned cfg_version(void) { return settings_version; }
@@ -61,6 +63,7 @@ static void reset(const char *text) {
     resolution = text;
     scene_res = "auto";
     upscaler = "fsr";
+    dlss_mode = "auto";
     native_index = -1;
     native_switched = native_switches = 0;
     tall_index = 3;
@@ -212,11 +215,36 @@ static void scene_pool(void) {
     dkb_wide_init();
     memcpy(&ratio, test_page + 0x118, 4);
     CHECK(page_pool() == dkb_scene_pool(dkb_wide_pool_bytes(3840, 2160), 1.0f) && ratio == 1.0f);
+    reset("3840x2160");   // 4.0 is the largest scene ratio, anything above it is not one
+    scene_res = "4.0";
+    scene_index = 1;
+    heapdef_grown = 1;
+    dkb_wide_init();
+    memcpy(&ratio, test_page + 0x118, 4);
+    CHECK(ratio == 4.0f && scene_switched == 1);
+    reset("3840x2160");
+    scene_res = "4.01";
+    scene_index = 1;
+    dkb_wide_init();
+    CHECK(scene_switched == 0);
     reset("7680x4320");   // the output's own pool is above the cap and is never cut
     scene_res = "2.0";
     scene_index = 1;
     dkb_wide_init();
     CHECK(page_pool() >= dkb_wide_pool_bytes(7680, 4320));
+    // dlss_mode gives the ratio only for a temporal upscaler and only while scene_res is auto
+    const char *sr[] = {"auto", "full", "auto"}, *up[] = {"dlss", "dlss", "fsr"};
+    float want[] = {1.5f, 1.0f, 0};
+    for (int i = 0; i < 3; i++) {
+        reset("3840x2160");
+        scene_res = sr[i], upscaler = up[i], dlss_mode = "quality";
+        scene_index = 1;
+        heapdef_grown = 1;
+        memset(test_page, 0, sizeof test_page);
+        dkb_wide_init();
+        memcpy(&ratio, test_page + 0x118, 4);
+        CHECK(ratio == want[i]);
+    }
 }
 
 // Native anti-aliasing: on only with the set present, the 3D at the output size and a temporal upscaler chosen; it
@@ -277,6 +305,8 @@ int main(void) {
     valid("7680x2160", 7680, 2160);
     valid("1920x1080", 1920, 1080);
     valid("1280x720", 1280, 720);
+    valid("640x360", 640, 360);
+    valid("960x540", 960, 540);
     configured("1920x1080", 1920, 1080, 0);
     configured("2560x1440", 2560, 1440, 0);
     configured("3840x2160", 3840, 2160, 0);
@@ -286,8 +316,8 @@ int main(void) {
     configured("1680x1050", 1680, 1050, 0);
     const char *bad[] = {"", "3440", "3440:1440", "3440x1440junk", "3440x1440\n",
                          "0x0", "1280x960", "1440x1080", "1278x800", "2560x0",
-                         "3441x1440", "3440x1441", "1278x720", "7682x1440", "7680x4322",
-                         "3440x718", "-3440x1440"};
+                         "3441x1440", "3440x1441", "640x358", "7682x1440", "7680x4322",
+                         "3440x358", "-3440x1440", "638x358"};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) rejected(bad[i]);
     reset("3440x1440");
     setting = 0;

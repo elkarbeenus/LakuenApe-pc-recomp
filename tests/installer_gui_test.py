@@ -4,7 +4,7 @@
 
 The end-to-end test runs the real CLI in --verify mode on a finished install (every step skips) and folds its events
 through the same code the window uses (the fixture's step keys are recomputed for the checkout under test, because the keys fingerprint recomp/, tools/ and runtime/). The install is build/inst-gui/e2e-install: hard links to build/install-test, so
-nothing there is written, except the state file and totk.ini, which a run rewrites and which are copied. The run hashes
+nothing there is written, except the state file and dkb.ini, which a run rewrites and which are copied. The run hashes
 the 17 GB RomFS; it is skipped when the hash differs from the expected one in all three tries. On the developer machine
 (RAM with a bad bit) a buffered read of a file sometimes returns flipped bits from the page cache while the file on
 disk is intact (an unbuffered read of install-test's romfs.bin gives the expected hash), so such a skip is the machine,
@@ -31,12 +31,14 @@ from installer import state as statefile  # noqa: E402
 from installer.events import Reporter  # noqa: E402
 from installer.runner import Context  # noqa: E402
 from installer.steps import all_steps  # noqa: E402
-from installer.guilogic import (DONE, FAILED, PENDING, RUNNING, SKIPPED, Catalog, Form, Model, Process,  # noqa: E402
-                                amount, describe_event, parse_line, windows_ui_language)
+from installer.guilogic import (Catalog, DONE, FAILED, Form, GAME_EXE, Model, PENDING, Process, RUNNING,  # noqa: E402
+                                SKIPPED, UI_LANGUAGES, amount, describe_event, needs_legacy_warm, parse_line,
+                                parse_warm_progress, run_precompile,
+                                windows_ui_language)
 
 INSTALLED = ROOT / 'build' / 'install-test'
 FIXTURE = ROOT / 'build' / 'inst-gui' / 'e2e-install'
-COPIED = ('totk.ini', statefile.NAME)   # written by a run, so never linked
+COPIED = ('dkb.ini', statefile.NAME)   # written by a run, so never linked
 START = {'type': 'start', 'release': 'r1', 'mode': 'install', 'dest': 'D:\\T', 'log': 'D:\\T.log',
          'steps': ['check', 'extract', 'lift', 'compile', 'prepare', 'cleanup']}
 
@@ -59,6 +61,45 @@ class ParseTest(unittest.TestCase):
     def test_unicode_survives(self):
         e = parse_line(json.dumps({'type': 'warning', 'id': 'x', 'params': {'p': 'Привет'}}, ensure_ascii=False))
         self.assertEqual(e['params']['p'], 'Привет')
+
+
+class ForwardTest(unittest.TestCase):
+    def test_cli_options_go_to_the_command_line_setup(self):
+        from unittest import mock
+        from installer import gui
+        with mock.patch('installer.cli.main', return_value=7) as cli_main:
+            self.assertEqual(gui.main(['--source', 'x.nup', '--dest=out', '--prepare']), 7)
+            cli_main.assert_called_once_with(['--source', 'x.nup', '--dest=out', '--prepare'])
+
+    def test_source_and_dest_alone_prefill_the_window(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from installer import gui
+        with tempfile.TemporaryDirectory() as d:
+            nup = Path(d) / 'game.nup'
+            nup.write_bytes(b'x')
+            vars = {n: mock.Mock() for n in ('nup', 'exefs', 'romfs', 'package', 'dest')}
+            app = SimpleNamespace(vars=vars)
+            with mock.patch('installer.cli.main') as cli_main, mock.patch.object(gui.tk, 'Tk'),                     mock.patch.object(gui, 'App', return_value=app) as make, mock.patch.object(gui, 'fix_tcl_paths'),                     mock.patch.object(gui, 'fix_dpi_awareness'), mock.patch.object(gui, 'windows_ui_language', return_value='en'):
+                self.assertEqual(gui.main(['--source', str(nup), '--dest=out', '--lang', 'en']), 0)
+                make.assert_called_once()
+                cli_main.assert_not_called()
+                vars['nup'].set.assert_called_once_with(os.path.normpath(nup))
+                vars['dest'].set.assert_called_once_with('out')
+                vars['exefs'].set.assert_not_called()
+                # one option more and it is the command line again
+                cli_main.return_value = 3
+                self.assertEqual(gui.main(['--source', str(nup), '--prepare']), 3)
+
+    def test_play_needs_a_finished_install(self):
+        from unittest import mock
+        from installer import gui
+        with tempfile.TemporaryDirectory() as d, mock.patch('subprocess.call', return_value=5) as call:
+            self.assertEqual(gui.main(['--play', d]), 1)   # empty folder: nothing to start
+            call.assert_not_called()
+            with mock.patch.object(gui, 'install_state', return_value='ready'):
+                self.assertEqual(gui.main(['--play', d]), 5)
+            self.assertEqual(call.call_args.kwargs['cwd'], d)
 
 
 class ModelTest(unittest.TestCase):
@@ -233,12 +274,17 @@ class FormTest(unittest.TestCase):
 
 
 class CatalogTest(unittest.TestCase):
-    def test_russian_covers_english_with_the_same_placeholders(self):
-        en, ru = Catalog('en').english, Catalog('ru').texts
-        self.assertEqual(sorted(set(en) - set(ru)), [])
-        self.assertEqual(sorted(set(ru) - set(en)), [])
-        holes = [k for k in en if sorted(re.findall(r'\{\w+\}', en[k])) != sorted(re.findall(r'\{\w+\}', ru[k]))]
-        self.assertEqual(holes, [])
+    def test_every_language_covers_english_with_the_same_placeholders(self):
+        en = Catalog('en').english
+        for lang in UI_LANGUAGES[1:]:
+            if lang == 'de':   # German covers the Bananza window only (test_german_has_the_bananza_window_...)
+                continue
+            other = Catalog(lang).texts
+            self.assertEqual(sorted(set(en) - set(other)), [], lang)
+            self.assertEqual(sorted(set(other) - set(en)), [], lang)
+            holes = [k for k in en
+                     if sorted(re.findall(r'\{\w+\}', en[k])) != sorted(re.findall(r'\{\w+\}', other[k]))]
+            self.assertEqual(holes, [], lang)
 
     def test_every_id_the_window_uses_exists(self):
         cat = Catalog('en')
@@ -246,12 +292,12 @@ class CatalogTest(unittest.TestCase):
                                    'process_died', 'result_ok', 'result_failed', 'result_cancelled')]
         ids += [f'step.{s}' for s in ('check', 'extract', 'lift', 'compile', 'prepare', 'cleanup')]
         ids += ['ui.state_' + n for n in ('started', 'done', 'skipped', 'pending', 'running', 'failed')]
-        for lang in ('en', 'ru'):
+        for lang in UI_LANGUAGES:
             cat.set_language(lang)
-            self.assertEqual([i for i in ids if not cat.has(i)], [])
+            self.assertEqual([i for i in ids if not cat.has(i)], [], lang)
 
     def test_codes_become_names(self):
-        for lang, korean in (('en', 'Korean'), ('ru', 'Корейский')):
+        for lang, korean in (('en', 'Korean'), ('ru', 'Корейский'), ('zh', '韩语')):
             cat = Catalog(lang)
             self.assertIn(korean, cat('warn.lang_needs_fonts', lang='ko'))
             self.assertNotIn(' ko ', cat('warn.lang_needs_fonts', lang='ko'))
@@ -276,7 +322,7 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(sorted(set(de) - set(en)), [])
         holes = [k for k in de if sorted(re.findall(r'\{\w+\}', en[k])) != sorted(re.findall(r'\{\w+\}', de[k]))]
         self.assertEqual(holes, [])
-        used = [k for k in en if k.startswith(('dkb.', 'ui.when_done', 'ui.power_', 'ui.update_', 'ui.launch_',
+        used = [k for k in en if k.startswith(('dkb.', 'ui.when_done', 'ui.power_', 'ui.update_', 'ui.self_update_', 'ui.launch_', 'ui.device_',
                                                 'step.dkb_', 'phase.dkb_', 'lang.'))]
         used += ['ui.play', 'ui.setup_again', 'ui.play_failed', 'ui.start', 'ui.dest', 'ui.result_ok']
         self.assertEqual([k for k in used if k not in de], [])
@@ -291,7 +337,7 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(describe_event(cat, {'type': 'start'}), '')
 
     def test_windows_language_is_a_known_value(self):
-        self.assertIn(windows_ui_language(), ('en', 'de', 'ru'))
+        self.assertIn(windows_ui_language(), UI_LANGUAGES)
 
 
 BREAK_CHILD = 'import time\nprint("ready", flush=True)\ntime.sleep(60)\n'
@@ -512,6 +558,137 @@ class EndToEndTest(unittest.TestCase):
         self.assertTrue(cancelled)
         self.assertEqual((code, model.result), (3, 'cancelled'))
         self.assertIsNone(model.error)
+
+
+class PrecompileTest(unittest.TestCase):
+    def test_parse_warm_progress(self):
+        self.assertEqual(parse_warm_progress('warm-shaders: up-to-date\n'), 'up-to-date')
+        self.assertEqual(parse_warm_progress('warm-shaders: 512/4096\r\n'), (512, 4096))
+        self.assertIsNone(parse_warm_progress('prepare-shaders: 4096 variants built'))
+
+    def test_run_precompile_up_to_date(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            (dest / 'shader-prepared.bin').write_bytes(b'x' * 16)
+            phases, progress = [], []
+            with mock.patch('installer.guilogic._run_precompile_proc') as run:
+                def fake(cmd, cwd, on_line=None, cancelled=None):
+                    on_line('warm-shaders: up-to-date\n')
+                    return 0, ['warm-shaders: up-to-date']
+                run.side_effect = fake
+                res = run_precompile(dest, on_phase=phases.append, on_progress=lambda a, b: progress.append((a, b)))
+            self.assertEqual(res, ('ready', None))
+            self.assertEqual(phases, [])
+            self.assertEqual(progress, [])
+
+    def test_run_precompile_streams_progress_and_updates_state(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            (dest / 'shader-prepared.bin').write_bytes(b'x' * 16)
+            statefile.save(dest, {'format': 1, 'steps': {'dkb_shaders': {'prepared': True}}},
+                           'dkb-install.json')
+            phases, progress = [], []
+            with mock.patch('installer.guilogic._run_precompile_proc') as run:
+                def fake(cmd, cwd, on_line=None, cancelled=None):
+                    on_line('warm-shaders: 0/512\n')
+                    on_line('warm-shaders: 256/512\n')
+                    on_line('warm-shaders: 512/512\n')
+                    return 0, ['warm-shaders: 512/512']
+                run.side_effect = fake
+                res = run_precompile(dest, on_phase=phases.append, on_progress=lambda a, b: progress.append((a, b)))
+            self.assertEqual(res, ('ok', None))
+            self.assertEqual(phases, ['warm'])
+            self.assertEqual(progress, [(0, 512), (256, 512), (512, 512)])
+            self.assertTrue(statefile.load(dest, 'dkb-install.json')['steps']['dkb_shaders']['libraries'])
+
+    def test_run_precompile_legacy_fallback(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            (dest / 'shader-prepared.bin').write_bytes(b'x' * 16)
+            statefile.save(dest, {'format': 1, 'steps': {'dkb_shaders': {'prepared': True}}},
+                           'dkb-install.json')
+            (dest / 'lib-warm.progress').write_bytes(b'1')   # an interrupted warm: the legacy fallback finishes it
+            calls, phases = [], []
+            with mock.patch('installer.guilogic._run_precompile_proc') as run:
+                def fake(cmd, cwd, on_line=None, cancelled=None):
+                    calls.append(cmd)
+                    if '--warm-shaders-if-needed' in cmd:
+                        return 2, ["dkb.exe: unknown option '--warm-shaders-if-needed'"]
+                    return 0, ['prepare-shaders: done']
+                run.side_effect = fake
+                res = run_precompile(dest, on_phase=phases.append)
+            self.assertEqual(res, ('ok', None))
+            self.assertEqual(phases, ['warm'])
+            self.assertIn('--warm-shaders', calls[1])
+            self.assertTrue(statefile.load(dest, 'dkb-install.json')['steps']['dkb_shaders']['libraries'])
+
+    def test_run_precompile_translates_when_prepared_missing(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            (dest / 'romfs').mkdir()
+            (dest / 'romfs' / 'index.json').write_text('{}', encoding='utf-8')
+            (dest / 'shader-cache').mkdir()
+            statefile.save(dest, {'format': 1, 'game': 'dkb458752', 'steps': {'dkb_shaders': {'prepared': True}}},
+                           'dkb-install.json')
+            tools_dir = dest / 'tools'
+            tools_dir.mkdir()
+            (tools_dir / 'dkb_shader_census.py').write_text('#\n', encoding='utf-8')
+            (tools_dir / 'pack_shader_cache.py').write_text('#\n', encoding='utf-8')
+            layout = SimpleNamespace(python=Path(sys.executable), tools=tools_dir, root=dest)
+            calls, phases = [], []
+            with mock.patch('installer.guilogic._run_precompile_proc') as run:
+                def fake(cmd, cwd, on_line=None, cancelled=None):
+                    calls.append(list(map(str, cmd)))
+                    if any('dkb_shader_census.py' in part for part in calls[-1]):
+                        (dest / 'seed-nvn2.bin').write_bytes(b'seed')
+                    if '--warm-shaders' in calls[-1] and on_line:
+                        on_line('warm-shaders: 10/10\n')
+                    return 0, []
+                run.side_effect = fake
+                res = run_precompile(dest, layout=layout, on_phase=phases.append)
+            self.assertEqual(res, ('ok', None))
+            self.assertEqual(phases, ['census', 'translate', 'pack', 'warm'])
+            self.assertFalse((dest / 'seed-nvn2.bin').exists())
+            self.assertTrue(statefile.load(dest, 'dkb-install.json')['steps']['dkb_shaders']['libraries'])
+
+    def test_run_precompile_skips_warm_when_setup_recorded_libraries_failed(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            (dest / 'shader-prepared.bin').write_bytes(b'x' * 16)
+            (dest / 'lib-warm.progress').write_bytes(b'1')
+            statefile.save(dest, {'format': 1, 'steps': {'dkb_shaders': {'prepared': True, 'libraries': False}}},
+                           'dkb-install.json')
+            with mock.patch('installer.guilogic._run_precompile_proc') as run:
+                self.assertEqual(run_precompile(dest), ('ready', None))
+                run.assert_not_called()
+            self.assertFalse(needs_legacy_warm(dest))
+
+    def test_run_precompile_cancel(self):
+        import threading
+        ev = threading.Event()
+        ev.set()
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            (dest / 'shader-prepared.bin').write_bytes(b'x' * 16)
+            self.assertEqual(run_precompile(dest, cancelled=ev), ('cancelled', None))
+
+    def test_play_now_invokes_precompile_when_prepared(self):
+        from unittest import mock
+        from installer import gui
+        with tempfile.TemporaryDirectory() as d, mock.patch('subprocess.call', return_value=0) as call, \
+                mock.patch.object(gui, 'install_state', return_value='ready'), \
+                mock.patch.object(gui, '_run_precompile_proc', return_value=(0, [])) as pre:
+            (Path(d) / GAME_EXE).write_bytes(b'')
+            (Path(d) / 'shader-prepared.bin').write_bytes(b'x' * 16)
+            self.assertEqual(gui.play_now(d, layout='L'), 0)
+            pre.assert_called_once()
+            self.assertIn('--warm-shaders-if-needed', pre.call_args[0][0][1])
+            call.assert_called_once()
 
 
 if __name__ == '__main__':

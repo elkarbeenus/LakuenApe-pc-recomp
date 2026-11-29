@@ -124,6 +124,11 @@ static struct {
 
 static PlatMutex load_lock = PLAT_MUTEX_INIT;
 static int has_descriptor_buffer = -1;   // VK_EXT_descriptor_buffer on the device (vk_device.c), -1 not asked for
+#ifdef __linux__
+static int has_linear_derivatives;
+
+void vk_fsr4_linear_derivatives(int enabled) { has_linear_derivatives = enabled; }
+#endif
 
 static uint64_t frames_now(void) { return __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED); }
 
@@ -142,7 +147,7 @@ static void on_message(uint32_t type, const wchar_t *message) {
 // there is no such folder.
 static int library_dir(int i, char *out, size_t cap) {
     if (i == 0) {
-        const char *e = cfg_get("TOTK_FSR_DIR");
+        const char *e = cfg_get("DKB_FSR_DIR");
         if (!e || !*e || strlen(e) >= cap) return 0;
         strcpy(out, e);
         return 1;
@@ -169,6 +174,14 @@ static void *symbol(const char *name) {
     return dlsym(G.lib, name);
 #endif
 }
+
+#ifdef __linux__
+// Whether a provider's name ends in kind (load: fsr4-vk names its providers "<version> Vulkan <kind>").
+static int name_ends(const char *name, const char *kind) {
+    size_t n = strlen(name), k = strlen(kind);
+    return n >= k && !strcmp(name + n - k, kind);
+}
+#endif
 
 // The library, the entry points, and the newest 4.x upscaler it lists for this device (the first of equal versions, so
 // a provider's Auto, which picks the GPU's model, comes before INT8 and FP8). 1 when FSR 4 can run here; the log says
@@ -217,7 +230,7 @@ static int load(void) {
     if (!G.create || !G.destroy || !G.query || !G.dispatch)   // (the handle stays: unloading a vendor library is not safe)
         return rt_log("fsr4: %s lacks the FidelityFX API's entry points; FSR 3.1 runs instead", path), 0;
     rt_log("fsr4: loaded %s", path);
-    const char *ldr = cfg_value("TOTK_FSR4_LDR");
+    const char *ldr = cfg_value("DKB_FSR4_LDR");
     G.ldr = *ldr && strcmp(ldr, "0");
     G.device_context = (VkDeviceContext){c->device, c->phys, vkGetDeviceProcAddr};
     struct ffxQueryDescGetVersions v = {0};
@@ -239,6 +252,9 @@ static int load(void) {
         } else {
             char listed[256] = "";
             unsigned best[3] = {0, 0, 0};
+#ifdef __linux__
+            const char *selected_name = "";
+#endif
             for (uint64_t i = 0; i < count; i++) {
                 const char *name = names[i] ? names[i] : "";
                 size_t used = strlen(listed);
@@ -248,10 +264,23 @@ static int load(void) {
                 if (u[0] == 4 && (!G.version_id || u[1] > best[1] || (u[1] == best[1] && u[2] > best[2]))) {
                     memcpy(best, u, sizeof best);
                     G.version_id = ids[i];
+#ifdef __linux__
+                    selected_name = name;
+#endif
                 }
             }
             if (!G.version_id)
                 rt_log("fsr4: no FSR 4 for this GPU (AMD's library has: %s); FSR 3.1 runs instead", listed);
+#ifdef __linux__
+            // fsr4-vk's Auto provider can select INT8 internally. Reject it before it creates a shader when the
+            // device lacks linear derivatives. An explicit FP8 provider or another library keeps its own checks.
+            // The providers are matched by their kind ("<version> Vulkan Auto", "<version> Vulkan INT8"), not by the
+            // version, so a newer fsr4-vk (4.1.2) is still checked.
+            else if (!has_linear_derivatives && (name_ends(selected_name, " Vulkan Auto") ||
+                                                 name_ends(selected_name, " Vulkan INT8")))
+                rt_log("fsr4: %s needs VK_KHR_compute_shader_derivatives with computeDerivativeGroupLinear enabled; "
+                       "FSR 3.1 runs instead", selected_name);
+#endif
             else
                 ok = 1, rt_log("fsr4: AMD's upscalers: %s; using %u.%u.%u%s", listed, best[0], best[1], best[2],
                                G.ldr ? " (FSR4_LDR: perceptual colour up to 1)" : "");
@@ -277,7 +306,7 @@ int vk_fsr4_wanted(void) {
     static int chosen;
     uint64_t f = frames_now();
     if (f != __atomic_load_n(&seen, __ATOMIC_RELAXED)) {
-        __atomic_store_n(&chosen, !strcmp(cfg_value("TOTK_UPSCALER"), "fsr4"), __ATOMIC_RELAXED);
+        __atomic_store_n(&chosen, !strcmp(cfg_value("DKB_UPSCALER"), "fsr4"), __ATOMIC_RELAXED);
         __atomic_store_n(&seen, f, __ATOMIC_RELAXED);
     }
     return __atomic_load_n(&chosen, __ATOMIC_RELAXED) && !__atomic_load_n(&G.failed, __ATOMIC_RELAXED) && usable();
@@ -300,7 +329,7 @@ int vk_fsr4_wants_descriptor_buffer(void) {
     // A Vulkan FSR 4 build such as fsr4-vk records with descriptor buffers, which the device has to enable when it is
     // created (Longshot vk_fsr4.cpp fsr4_wants_descriptor_buffer): only with upscaler = fsr4 at the start and the
     // library in one of its folders.
-    if (strcmp(cfg_value("TOTK_UPSCALER"), "fsr4")) return 0;
+    if (strcmp(cfg_value("DKB_UPSCALER"), "fsr4")) return 0;
     char path[1280];
     return library_file(0, LIB_NAME, path, sizeof path) || library_file(1, LIB_NAME, path, sizeof path);
 #endif
@@ -829,4 +858,7 @@ void vk_fsr4_release(void) {   // device idle
     G.prep = VK_NULL_HANDLE, G.prep_layout = VK_NULL_HANDLE, G.prep_set = VK_NULL_HANDLE;
     G.passes = 0, G.exposure_set = 0;
     has_descriptor_buffer = -1;
+#ifdef __linux__
+    has_linear_derivatives = 0;
+#endif
 }

@@ -6,24 +6,26 @@
 For Donkey Kong Bananza add --game dkb (needs generated/dkb100 and build/xlate): --out defaults to build/release/DKB-Setup and a
 bare --zip writes DKB-Setup-<version>-windows.zip beside it, and with it DKB-Launcher.exe and dkb-release.txt, the
 manifest the launcher updates from (write_launcher_release). The folder carries every runtime source instead of
-libtotkrt.a, has no hactool, and --prove does not apply. The TotK description below is otherwise the same.
+libdkbrt.a, has no hactool, and --prove does not apply. The TotK description below is otherwise the same.
 
-Needs Python 3.14 (tarfile reads the MSYS2 .zst packages), uv on PATH and network access on the first run. Downloads are
+Needs Python 3.14 (tarfile reads the MSYS2 .zst packages), uv and CMake on PATH (CMake: or in MSYS2 UCRT64's bin,
+C:\\msys64\\ucrt64\\bin or MSYS2_UCRT64_BIN) and network access on the first run. Downloads are
 cached in toolchain/release-dl/ and checked against the sha256 in PINS; a mismatch stops the build. The folder holds:
 
     python/    python.org embeddable 3.14.9 + the packages of tools/requirements-installer.txt + tkinter (the Tcl/Tk 9.0
                files come out of the python.org installer's own component MSI, unpacked with msiexec /a and expand.exe;
                the installer is never run)
-    llvm/      llvm-mingw, x86_64 only, the files clang and lld need to compile and link totk.exe
-    runtime/   libtotkrt.a (build_game.py --make-runtime-lib with llvm/), the runtime headers, romfs.c, patches.c and
+    llvm/      llvm-mingw, x86_64 only, the files clang and lld need to compile and link dkb.exe
+    runtime/   libdkbrt.a (build_game.py --make-runtime-lib with llvm/), the runtime headers, romfs.c, patches.c and
                ov_zstd.c (compiled per install), deps/ (headers and import libraries of SDL3, Opus, libvpx, Vulkan and VMA)
-    bin/       totk_xlate.exe (+ .id), hactool.exe, SDL3.dll (upstream), libopus-0.dll, ninja.exe
-    recomp/, tools/, data/, installer/, licenses/, THIRD_PARTY_NOTICES.md, LICENSE, LICENSE-MIT, totk.ini.example
+    bin/       dkb_xlate.exe (+ .id), hactool.exe, SDL3.dll (built here with libusb, build_sdl), libusb-1.0.dll,
+               libopus-0.dll, ninja.exe
+    recomp/, tools/, data/, installer/, licenses/, THIRD_PARTY_NOTICES.md, LICENSE, LICENSE-MIT, dkb.ini.example
     VERSION    the repository's VERSION plus the commit, 0.1.0+973c626; the installer's release string
     TotK-Setup.exe  installer/launcher/launcher.c built with llvm/ (-mwindows): starts python/pythonw.exe -m installer.gui
                     with its own arguments (for Bananza it is also the launcher, docs/installer.md)
 
---prove compiles the generated C and links build/release-check/totk.exe with nothing but the folder's python/, llvm/,
+--prove compiles the generated C and links build/release-check/dkb.exe with nothing but the folder's python/, llvm/,
 runtime/ and bin/ (PATH holds the Windows system directory and those), then runs the four probes there.
 
 Both need one game version extracted and lifted first (tools/extract.py, recomp/gen.py): generated/v121 or, without
@@ -73,10 +75,14 @@ PINS = {
     'llvm-mingw': (f'https://github.com/mstorsjo/llvm-mingw/releases/download/{LLVM_VERSION}/'
                    f'llvm-mingw-{LLVM_VERSION}-ucrt-x86_64.zip',
                    'fd5462b7f5d93b2ff981fcd3f9c7e427e47f3203c64ea91c27bcc444eebd74cd'),
-    'sdl3-dll': (f'https://github.com/libsdl-org/SDL/releases/download/release-{SDL_VERSION}/SDL3-{SDL_VERSION}-win32-x64.zip',
-                 '75c2c0fc74e7d1206aaedc22893a35887332f4f85f5c8b74fddc10d177985f2c'),
-    'sdl3-devel': (f'https://github.com/libsdl-org/SDL/releases/download/release-{SDL_VERSION}/SDL3-devel-{SDL_VERSION}-mingw.tar.gz',
-                   '049b9dd711e3fb3f8d84feb998dfec54a75e17cf539c4a80ff4d058d839771cf'),
+    # SDL3 is built from its source release (build_sdl): the upstream Windows DLL has no libusb (#496)
+    'sdl3-src': (f'https://github.com/libsdl-org/SDL/releases/download/release-{SDL_VERSION}/SDL3-{SDL_VERSION}.tar.gz',
+                 '9c75cf16330322c217dedd2e0609f1124f1b54b8633e763467b4684d0f4334a3'),
+    'libusb': (MSYS2 + 'mingw-w64-ucrt-x86_64-libusb-1.0.30-1-any.pkg.tar.zst',
+               '20106e6ff31b4581bb111b28a68b6b79a50dc3e5fc3033944e1c4b3ff8cd812e'),
+    # libusb is LGPL-2.1: its MSYS2 source package goes into licenses/ beside the DLL it built
+    'libusb-src': ('https://repo.msys2.org/mingw/sources/mingw-w64-libusb-1.0.30-1.src.tar.zst',
+                   'e1052bbff0fe7a7ce25b847ca5f69d7ecafe1c644a3d07f971e770c3a44724f6'),
     'ninja': ('https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip',
               '07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65'),
     'opus': (MSYS2 + 'mingw-w64-ucrt-x86_64-opus-1.6.1-2-any.pkg.tar.zst',
@@ -96,9 +102,9 @@ PINS = {
 }
 # The component MSI inside the python.org installer that carries Tcl/Tk and tkinter (Burn names its payloads a0..a27).
 TCLTK_PAYLOAD = ('a12', 'ac87609db3f715404dd41a989c2f1706ea1512f3d86217f938d11c63af8eb505')
-SDL3_DLL_SHA256 = '2b4b128d8d510cc2d442693cf848c050d700d43dc667afe9e5fd82b0570d667e'   # SDL3.dll inside the SDL zip
+MSYS2_UCRT64_BIN = Path(os.environ.get('MSYS2_UCRT64_BIN', r'C:\msys64\ucrt64\bin'))   # CMake when it is not on PATH
 
-# llvm-mingw: what clang and lld need to compile and link totk.exe for x86_64-w64-mingw32 (dynamic LLVM, libc++, compiler-rt).
+# llvm-mingw: what clang and lld need to compile and link dkb.exe for x86_64-w64-mingw32 (dynamic LLVM, libc++, compiler-rt).
 LLVM_BIN = {'clang.exe', 'clang++.exe', 'clang-23.exe', 'ld.lld.exe', 'llvm-ar.exe', 'llvm-ranlib.exe', 'llvm-nm.exe',
             'llvm-objdump.exe', 'llvm-objcopy.exe', 'llvm-strip.exe', 'llvm-readobj.exe', 'llvm-dlltool.exe',
             'llvm-rc.exe', 'llvm-cvtres.exe', 'llvm-windres.exe', 'llvm-wrapper.exe', 'mingw32-common.cfg',
@@ -116,7 +122,7 @@ TOOLS_DIRS = ['vendor/macnativegames', 'data']   # data/: expected hashes
 RUNTIME_SUFFIXES = {'.h', '.inc', '.ico'}   # .ico: the installer window icon
 
 # --game dkb: Bananza builds the whole runtime from source at install time (installer/bananza.py, build_game.py
-# --full-build), so the folder carries every runtime source and the translator's inputs instead of libtotkrt.a.
+# --full-build), so the folder carries every runtime source and the translator's inputs instead of libdkbrt.a.
 GAME = 'totk'
 GAMES = {'totk': dict(lifted=('v121', 'v143'), name='TotK-Setup'), 'dkb': dict(lifted=('dkb100',), name='DKB-Setup')}
 DKB_TOOLS_FILES = ['build_xlate.py', 'dkb_pack_romfs.py', 'dkb_shader_census.py', 'dkb_wide_layout.py',
@@ -308,31 +314,90 @@ def build_llvm(out):
 
 # ---- bin/ and deps ---------------------------------------------------------------------------------------------------
 
-def build_bin(out):
+def cmake_program():
+    """CMake from PATH, else from MSYS2 UCRT64 (mingw-w64-ucrt-x86_64-cmake); the GitHub Windows runner has it on PATH."""
+    found = shutil.which('cmake') or shutil.which('cmake', path=str(MSYS2_UCRT64_BIN))
+    if not found:
+        sys.exit(f'cmake not found on PATH or in {MSYS2_UCRT64_BIN} (MSYS2_UCRT64_BIN): SDL3 is built with it (build_sdl)')
+    return Path(found)
+
+
+def pe_imports(objdump, dll):
+    """The DLL names a PE image imports, as llvm-objdump -p lists them."""
+    r = subprocess.run([str(objdump), '-p', str(dll)], check=True, capture_output=True, text=True)
+    return [line.split(':', 1)[1].strip() for line in r.stdout.splitlines() if line.strip().startswith('DLL Name:')]
+
+
+def build_sdl(llvm_bin, ninja, exe='.exe'):
+    """SDL3 built from its pinned source release with llvm-mingw (llvm_bin: its bin/) and libusb, installed into
+    toolchain/release-work/sdl3-libusb/install (bin/SDL3.dll, lib/libSDL3.dll.a, include/SDL3) and returned; kept
+    there while the source, libusb and llvm-mingw pins stay the same.
+
+    Why: SDL starts the Switch 2 controllers over USB (SDL_hidapi_switch2.c) only through libusb: it sends their
+    start-up commands on the controller's second, non-HID interface. The upstream Windows SDL3.dll and MSYS2's are built
+    without libusb, so a Switch 2 GameCube or Pro Controller on USB showed up as a gamepad that never sent input unless
+    Steam Input woke it (#496). With SDL_HIDAPI_LIBUSB_SHARED, SDL3.dll loads libusb-1.0.dll (MSYS2, LGPL-2.1, shipped
+    unmodified beside it, build_bin) when it is present and does without it otherwise; libusb is not linked in.
+    The configuration follows mkw-recomp's tools/build/windeps.py build_sdl (MIT)."""
+    dest = WORK / 'sdl3-libusb'
+    key = f'{PINS["sdl3-src"][1]} {PINS["libusb"][1]} {LLVM_VERSION}\n'
+    stamp, prefix = dest / '.built', dest / 'install'
+    if stamp.is_file() and stamp.read_text() == key:
+        return prefix
+    shutil.rmtree(dest, ignore_errors=True)
+    src = unpack('sdl3-src') / f'SDL3-{SDL_VERSION}'
+    usb = unpack('libusb') / 'ucrt64'
+    cc = (Path(llvm_bin) / 'x86_64-w64-mingw32-').as_posix()   # forward slashes: CMake reads backslashes as escapes
+    build = dest / 'build'
+    cmake = cmake_program()
+    run([cmake, '-S', src, '-B', build, '-G', 'Ninja', f'-DCMAKE_MAKE_PROGRAM={Path(ninja).as_posix()}',
+         '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_SYSTEM_NAME=Windows', '-DCMAKE_SYSTEM_PROCESSOR=x86_64',
+         f'-DCMAKE_C_COMPILER={cc}clang{exe}', f'-DCMAKE_CXX_COMPILER={cc}clang++{exe}',
+         f'-DCMAKE_RC_COMPILER={cc}windres{exe}', f'-DCMAKE_INSTALL_PREFIX={prefix.as_posix()}',
+         '-DSDL_SHARED=ON', '-DSDL_STATIC=OFF', '-DSDL_TEST_LIBRARY=OFF', '-DSDL_TESTS=OFF', '-DSDL_EXAMPLES=OFF',
+         '-DSDL_HIDAPI_LIBUSB=ON', '-DSDL_HIDAPI_LIBUSB_SHARED=ON',
+         f'-DLibUSB_LIBRARY={(usb / "lib" / "libusb-1.0.dll.a").as_posix()}',
+         f'-DLibUSB_INCLUDE_PATH={(usb / "include" / "libusb-1.0").as_posix()}'], stdout=subprocess.DEVNULL)
+    run([cmake, '--build', build, '--target', 'install'], stdout=subprocess.DEVNULL)
+    config = (build / 'include-config-release' / 'build_config' / 'SDL_build_config.h').read_text(encoding='utf-8')
+    if '#define SDL_LIBUSB_DYNAMIC "libusb-1.0.dll"' not in config:
+        sys.exit('SDL3 was built without libusb: the Switch 2 controllers would not start over USB (#496)')
+    # Only Windows' own DLLs: a libc++ or libunwind import from llvm-mingw would fail to load on the player's PC
+    system = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
+    for dll in (prefix / 'bin' / 'SDL3.dll', usb / 'bin' / 'libusb-1.0.dll'):
+        names = pe_imports(Path(llvm_bin) / f'llvm-objdump{exe}', dll)
+        foreign = [n for n in names if not n.lower().startswith('api-ms-win-') and
+                   (os.name != 'nt' or not (system / n).is_file())]
+        if os.name != 'nt':
+            print(f'{dll.name} imports {", ".join(names)}')   # a cross test build: no System32 to look in
+        elif foreign:
+            sys.exit(f'{dll}: imports {", ".join(foreign)}, which Windows does not carry and the release does not ship')
+    stamp.write_text(key)
+    return prefix
+
+
+def build_bin(out, sdl):
     b = out / 'bin'
     b.mkdir(parents=True, exist_ok=True)
-    for f in ('totk_xlate.exe', 'totk_xlate.id'):
+    for f in ('dkb_xlate.exe', 'dkb_xlate.id'):
         src = MAIN_ROOT / 'build' / 'xlate' / f
         if not src.is_file():
             sys.exit(f'{src}: missing; build the shader translator with: .venv\\Scripts\\python tools\\build_xlate.py')
         shutil.copy2(src, b / f)
     if GAME == 'totk':   # Bananza's installer extracts with its own tools, not hactool
         shutil.copy2(MAIN_ROOT / 'toolchain' / 'hactool' / 'hactool.exe', b / 'hactool.exe')
-    dll = unpack('sdl3-dll') / 'SDL3.dll'
-    if sha256_file(dll) != SDL3_DLL_SHA256:
-        sys.exit(f'{dll}: not the pinned SDL3.dll')
-    shutil.copy2(dll, b / 'SDL3.dll')
+    shutil.copy2(sdl / 'bin' / 'SDL3.dll', b / 'SDL3.dll')
+    shutil.copy2(unpack('libusb') / 'ucrt64' / 'bin' / 'libusb-1.0.dll', b / 'libusb-1.0.dll')   # SDL3.dll loads it
     shutil.copy2(unpack('opus') / 'ucrt64' / 'bin' / 'libopus-0.dll', b / 'libopus-0.dll')
     shutil.copy2(unpack('ninja') / 'ninja.exe', b / 'ninja.exe')
 
 
-def build_deps(out):
+def build_deps(out, sdl):
     """runtime/deps: the headers and import libraries build_game.py --deps expects (include/, lib/)."""
     d = out / 'runtime' / 'deps'
     (d / 'include').mkdir(parents=True, exist_ok=True)
     (d / 'lib').mkdir(parents=True, exist_ok=True)
-    sdl = unpack('sdl3-devel') / f'SDL3-{SDL_VERSION}' / 'x86_64-w64-mingw32'
-    copy_tree(sdl / 'include', d / 'include')
+    copy_tree(sdl / 'include' / 'SDL3', d / 'include' / 'SDL3')
     shutil.copy2(sdl / 'lib' / 'libSDL3.dll.a', d / 'lib')
     for pkg, dirs, libs in (('opus', ['opus'], ['libopus.dll.a']), ('libvpx', ['vpx'], ['libvpx.a']),
                             ('vulkan-headers', ['vulkan', 'vk_video'], []), ('vulkan-loader', [], ['libvulkan-1.dll.a']),
@@ -356,7 +421,9 @@ def collect_licenses(out):
         (unpack('vulkan-headers') / 'ucrt64' / 'share' / 'licenses' / 'vulkan-headers' / 'LICENSE', 'vulkan-headers-LICENSE.txt'),
         (unpack('vulkan-loader') / 'ucrt64' / 'share' / 'licenses' / 'vulkan-loader' / 'LICENSE', 'vulkan-loader-LICENSE.txt'),
         (unpack('vma') / 'ucrt64' / 'share' / 'licenses' / 'VulkanMemoryAllocator' / 'LICENSE', 'vulkan-memory-allocator-LICENSE.txt'),
-        (unpack('sdl3-dll') / 'LICENSE.txt', 'SDL3-LICENSE.txt'),
+        (unpack('sdl3-src') / f'SDL3-{SDL_VERSION}' / 'LICENSE.txt', 'SDL3-LICENSE.txt'),
+        (unpack('libusb') / 'ucrt64' / 'share' / 'licenses' / 'libusb' / 'COPYING', 'libusb-COPYING.txt'),
+        (fetch('libusb-src'), 'mingw-w64-libusb-1.0.30-1.src.tar.zst'),
         (unpack('zstd') / 'ucrt64' / 'share' / 'licenses' / 'zstd' / 'LICENSE', 'zstd-LICENSE.txt'),
         (ROOT / 'runtime' / 'shaders' / 'ffx' / 'LICENSE.txt', 'FidelityFX-FSR-LICENSE.txt'),
     ]
@@ -384,7 +451,7 @@ def lifted_version():
 
 
 def runtime_lib(out, llvm):
-    """Build libtotkrt.a with the folder's llvm/ and copy it, the headers and the install-side sources into runtime/."""
+    """Build libdkbrt.a with the folder's llvm/ and copy it, the headers and the install-side sources into runtime/."""
     if GAME == 'dkb':   # no prebuilt library: the installer compiles the full runtime sources
         copy_tree(ROOT / 'runtime', out / 'runtime', lambda r: '__pycache__' in r)
         # build_game.runtime_sources() keeps only these files, so a release unpacked over an older one cannot
@@ -402,7 +469,7 @@ def runtime_lib(out, llvm):
          '--deps', out / 'runtime' / 'deps', '--ninja', out / 'bin' / 'ninja.exe', '--gen', gen, '--out', build],
         env=clean_env(llvm / 'bin', out / 'bin'))
     rt = out / 'runtime'
-    shutil.copy2(build / 'libtotkrt.a', rt / 'libtotkrt.a')
+    shutil.copy2(build / 'libdkbrt.a', rt / 'libdkbrt.a')
     for p in sorted((ROOT / 'runtime').rglob('*')):
         if p.suffix in RUNTIME_SUFFIXES and p.is_file():
             (rt / p.relative_to(ROOT / 'runtime')).parent.mkdir(parents=True, exist_ok=True)
@@ -411,7 +478,7 @@ def runtime_lib(out, llvm):
         shutil.copy2(ROOT / 'runtime' / name, rt / name)
 
 
-def build_sources(out):
+def build_sources(out, *, setup_program=None):
     copy_tree(ROOT / 'recomp', out / 'recomp', lambda r: not r.endswith(('.py', '.txt')) or '__pycache__' in r)
     for f in TOOLS_FILES:
         (out / 'tools').mkdir(exist_ok=True)
@@ -427,7 +494,15 @@ def build_sources(out):
         text = shader_list.history(MAIN_ROOT / 'refs' / 'MacNativeGames', MNG_COMMIT)
         (out / 'data' / 'shader_list.tsv').write_text(text, encoding='utf-8', newline='\n')
     copy_tree(ROOT / 'installer', out / 'installer', lambda r: '__pycache__' in r or r.startswith('launcher/'))
-    shutil.copy2(ROOT / 'totk.ini.example', out / ('dkb.ini.example' if GAME == 'dkb' else 'totk.ini.example'))
+    shutil.copy2(ROOT / 'dkb.ini.example', out / 'dkb.ini.example')
+    if GAME == 'dkb':
+        profile = json.loads((ROOT / 'tools' / 'release' / 'recomplauncher.json').read_text(encoding='utf-8'))
+        if setup_program:   # The bundled installers can both prepare and play. Source packages use play.sh.
+            profile['prepare']['program'] = [setup_program]
+            profile['start'] = {'program': [setup_program], 'args': ['--play', '{install}/game']}
+            if setup_program.endswith('.exe'):   # the game the build leaves, as prepare.done names it
+                profile['prepare']['done'] = ['{install}/game/dkb.exe']
+        (out / 'recomplauncher.json').write_text(json.dumps(profile, indent=2) + '\n', encoding='utf-8')
     shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES.md', out / 'THIRD_PARTY_NOTICES.md')
     for lic in sorted(ROOT.glob('LICENSE*')):   # GPL-3.0-or-later, and MIT for the files from TotK Recomp
         shutil.copy2(lic, out / lic.name)
@@ -470,12 +545,12 @@ DEPENDENT_LOAD_FLAG = '0x800'   # LOAD_LIBRARY_SEARCH_SYSTEM32 for the launcher'
 
 
 def launcher_header(path, game=None):
-    """launcher_text.h: the launcher's messages in English and Russian, taken from the installer's catalog (a dkb.
-    id replaces the plain one for Bananza), and LAUNCHER_REPO, the repository whose releases the launcher installs
-    from (empty for TotK: no launcher releases, the exe is only the setup)."""
+    """launcher_text.h: the launcher's messages in English, Russian and Chinese, taken from the installer's catalog
+    (a dkb. id replaces the plain one for Bananza), and LAUNCHER_REPO, the repository whose releases the launcher
+    installs from (empty for TotK: no launcher releases, the exe is only the setup)."""
     game = game or GAME
-    lines = ['/* generated by tools/make_release.py from installer/text/{en,ru}.json */']
-    for lang in ('en', 'ru'):
+    lines = ['/* generated by tools/make_release.py from installer/text/{en,ru,zh}.json */']
+    for lang in ('en', 'ru', 'zh'):
         texts = json.loads((ROOT / 'installer' / 'text' / f'{lang}.json').read_text(encoding='utf-8'))
         for key in LAUNCHER_TEXT:
             text = texts.get('dkb.launcher.' + key) if game == 'dkb' else None
@@ -634,7 +709,7 @@ def write_zip(out, path):
 
 
 def prove(out):
-    """Compile the generated C and link totk.exe with the folder's tools only, then run the probes next to it."""
+    """Compile the generated C and link dkb.exe with the folder's tools only, then run the probes next to it."""
     out = out.resolve()
     version = lifted_version()
     gen = MAIN_ROOT / 'generated' / version
@@ -643,15 +718,15 @@ def prove(out):
     env = clean_env(out / 'python', out / 'llvm' / 'bin', out / 'bin')
     t0 = time.time()
     run([out / 'python' / 'python.exe', out / 'tools' / 'build_game.py', '--toolchain', out / 'llvm',
-         '--deps', out / 'runtime' / 'deps', '--runtime', out / 'runtime', '--runtime-lib', out / 'runtime' / 'libtotkrt.a',
+         '--deps', out / 'runtime' / 'deps', '--runtime', out / 'runtime', '--runtime-lib', out / 'runtime' / 'libdkbrt.a',
          '--ninja', out / 'bin' / 'ninja.exe', '--version', version, '--gen', gen, '--out', chk, '--exefs', ext / 'exefs',
          '--romfs', ext / 'romfs', '--profile', chk / 'profile'], env=env)
     print(f'prove: build {time.time() - t0:.0f} s')
-    for dll in ('SDL3.dll', 'libopus-0.dll'):
+    for dll in ('SDL3.dll', 'libusb-1.0.dll', 'libopus-0.dll'):
         shutil.copy2(out / 'bin' / dll, chk / dll)
     failed = []
     for probe in PROBES:
-        r = subprocess.run([str(chk / 'totk.exe'), probe], cwd=chk, env=clean_env(chk), capture_output=True, text=True,
+        r = subprocess.run([str(chk / 'dkb.exe'), probe], cwd=chk, env=clean_env(chk), capture_output=True, text=True,
                            timeout=900)
         tail = (r.stdout.strip().splitlines() or [''])[-1]
         print(f'{probe}: exit {r.returncode}: {tail}')
@@ -681,7 +756,7 @@ def main():
         args.zip = out.parent / f'{GAMES[GAME]["name"]}-{version()}-windows.zip'
     if args.prove:
         if GAME == 'dkb':
-            sys.exit('--prove needs libtotkrt.a, which the dkb folder does not carry (it compiles the runtime at install)')
+            sys.exit('--prove needs libdkbrt.a, which the dkb folder does not carry (it compiles the runtime at install)')
         prove(out)
         return
     if out.exists():
@@ -689,10 +764,11 @@ def main():
     out.mkdir(parents=True)
     build_python(out)
     llvm = build_llvm(out)
-    build_bin(out)
-    build_deps(out)
+    sdl = build_sdl(unpack('llvm-mingw') / f'llvm-mingw-{LLVM_VERSION}-ucrt-x86_64' / 'bin', unpack('ninja') / 'ninja.exe')
+    build_bin(out, sdl)
+    build_deps(out, sdl)
     runtime_lib(out, llvm)
-    build_sources(out)
+    build_sources(out, setup_program='DKB-Setup.exe')
     build_launcher(out, llvm)
     collect_licenses(out)
     check_folder(out)

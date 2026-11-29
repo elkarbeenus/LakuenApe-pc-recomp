@@ -13,7 +13,7 @@ site hidproxy main 73bea0 9404d9d0 2a1f03e0   # bl sub_71008725E0 -> mov w0, wzr
 # x8 is dead here: 1ead28 calls 1eaf30, whose first instruction writes w8 before
 # reading it. Keep the controller's present interval at +0x40 and its original
 # load at 1ead2c; nvn_api_obj.c present_period uses the host cap with realtime on.
-set realtime TOTK_REALTIME 0
+set realtime DKB_REALTIME 0
 site realtime main 1ead24 aa1303e0 @page:x8 b9400d01 b9005281 b9005681 aa1303e0
 
 # Clock producers divide 60 by the controller's integer FPS. Read the precise
@@ -97,7 +97,7 @@ set dkbtall DKB_TALL 0
 site dkbtall main 51ed5c 1e21080a 1e21080a 947cc545  # fmul s10, s0, s1 in the camera projection reset (3.2.0 45e244)
 site dkbtall main 44eac0 1e21080a 1e21080a 948005ec  # fmul s10, s0, s1 in the camera projection update (3.2.0 4db8b0)
 
-set mousecamera TOTK_MOUSE_CAMERA 0
+set mousecamera DKB_MOUSE_CAMERA 0
 
 # CameraPoserFollowLimit's manual yaw update and CameraAngleVerticalCtrl::exeUserCtrl.
 # Keep each original instruction, then call the host adapter in runtime/dkb_camera.c. The five
@@ -136,14 +136,16 @@ site mousecamera main 173587c aa0003f3 aa0003f3 94346a71   # AcceptRequest manua
 #   41075c: the cell, before an entry flagged in bit 31 branches to 410eb8 (tbnz at 410764) and before its vtable slot
 #           +0x10 is loaded and compared or called at 410768 (only the fall-through reaches it) -> next entry.
 #   410ee0: the cell's +0x48 on the bit-31 path; 410edc already sends a null one to 41164c -> 41164c.
-#   410794: the cell's element array (+0x4f10, loaded at 410790) -> 410e54, the path of an index past the cell's count.
+#   410794: the element the cell's array (+0x4f10, loaded at 410790) gives at the index (x10 + x21 * 8; a check of
+#           the array base alone passed while the element was unmapped, #443) -> 410e54, the path of an index past
+#           the cell's count.
 # Every failed check is logged (runtime/patches.c guard_fail). Opt-out: DKB_FIX_POOL_GUARD=0. Update 3.2.0
 # (patches-dkb458752.txt) carries the same guards at main+0x429480.
 set poolguard DKB_FIX_POOL_GUARD 1
 guard poolguard main 410df0 410d4c ptr x9 f9401927 st32 x29 -2c ffffffff
 guard poolguard main 41075c 410d4c vcall x9 b940028a
 guard poolguard main 410ee0 41164c ptr x20 aa1403e0
-guard poolguard main 410794 410e54 ptr x10 f875794a
+guard poolguard main 410794 410e54 load x10 f875794a
 # #218 crash 2: f_7000108020 caches up to 256 ids in nodes taken from a free list (owner+0x76b38+0x18, count +0x28). When the
 # free list is empty its own code takes a null node and loads its payload at +0x10 (108510). The guard continues the
 # loop instead (108468): the id is not cached and may come back on a later pass.
@@ -200,7 +202,7 @@ spin main 5803b4 5803c8   # recursive spin lock
 # The game's dynamic-resolution controller (the function at main 3c12b4) steps a ratio of the virtual display
 # to the 3D scene size by frame-time load, quantises it against a table (1.375, 1.5, 1.667 ... 3.0) and stores
 # it at 3c1628. Under emulation it settles at 1.5, so the 3D scene is 2/3 of the display on each side. Load the
-# ratio from page +0x118 instead (runtime/dkb_wide.c, TOTK_SCENE_RES, 1.0 draws the scene at the full display).
+# ratio from page +0x118 instead (runtime/dkb_wide.c, DKB_SCENE_RES, 1.0 draws the scene at the full display).
 # The next instruction overwrites x9, so it is free scratch. Off by default: the game's own control runs.
 # The controller also keeps the unquantised ratio in s8, which its hold test (fcmp s8, s9 at 3c154c) and two
 # per-view scales (3c1650, 3c172c) read: load the same ratio into s8 at the join 3c1548, whose own load
@@ -217,6 +219,14 @@ site dkbscene main 3c1624 bd400120 @page:x9 bd411920
 set recguard DKB_FIX_RECORD_GUARD 1
 guard recguard main a37a84 a3a388 ptr x10 3dc00140
 guard recguard main a37a9c a3a388 ptr x11 3dc00160
+
+# #428: once a frame f_70003bf7d0 (3.2.0 f_7000377064) walks a list of GPU buffers at [x0+0x10], [x0+8] entries
+# long, and calls each entry's virtual +0x20 to switch it to its next copy. The list holds 256 entries, but the
+# count can pass it in a busy frame: both crash reports had 263 counted, entries 0-255 good and entry 256 read from
+# past the list (a vtable of 1). The walk now stops at 256. w9 is free here (the loop writes it before reading it);
+# the clamp uses no flags (min as 256 + ((n - 256) & ((n - 256) >> 31))). Opt-out: DKB_FIX_LIST_CAP=0.
+set listcap DKB_FIX_LIST_CAP 1
+site listcap main 3bf898 b9400a68 b9400a68 51040109 0a897d29 11040128  # w8 = min(w8, 256) without flags
 
 # #214: text is soft above 1080p. nn::fontll rasterises each glyph at run time from the font's CFF outline, at the
 # layout size, so a larger output only magnifies it. Off by default; DKB_FONT_SCALE=1 turns it on: raster at k=2 and

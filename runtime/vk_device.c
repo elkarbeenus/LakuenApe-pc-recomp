@@ -10,6 +10,7 @@
 #include "cfg.h"
 #include "host.h"
 #include "vk.h"
+#include "vk_dlssg.h"
 #include "platform/platform.h"
 
 static VkCtx g_vk;
@@ -64,33 +65,50 @@ static int instance_ext_present(const char *name) {
 // Mesa's drivers (RADV on Linux and the Steam Deck) keep a shader cache of their own beside our pipeline cache, by
 // default in ~/.cache and up to 1 GB: about 35 MB in a minute of the title screen. A Deck's /home is small and the game
 // usually sits on the SD card, so unless MESA_SHADER_CACHE_DIR names a folder, it goes to mesa-cache beside the exe.
-static void mesa_cache_beside_exe(void) {
+// NVIDIA's Linux driver does the same in ~/.cache/nvidia: __GL_SHADER_DISK_CACHE_PATH sends it to nv-cache beside the
+// exe, so the install folder holds every cache and deleting it leaves nothing behind (#402). NVIDIA's Windows driver
+// reads __GL_SHADER_DISK_CACHE_PATH too, but does not create the folder: pointed at a missing one, it keeps no disk
+// cache and compiles every pipeline again at each start (#437: the library prebuild took 300 s instead of 0.2 s on a
+// GTX 1650). So the folder is created before the variable names it.
+static void cache_beside_exe(const char *var, const char *name) {
     char dir[PLAT_PATH_MAX * 2];
-    if (plat_getenv("MESA_SHADER_CACHE_DIR", dir, sizeof dir)) return;
+    if (plat_getenv(var, dir, sizeof dir)) return;
     int len = plat_exe_path(dir, sizeof dir - 16);
     char *cut = len ? plat_last_sep(dir) : NULL;
     if (!cut) return;
-    strcpy(cut + 1, "mesa-cache");
-    plat_setenv("MESA_SHADER_CACHE_DIR", dir);
+    strcpy(cut + 1, name);
+    plat_file_mkdir_p(dir);
+    plat_setenv(var, dir);
 }
 
-#ifndef _WIN32
-// Both Linux drivers cap their shader cache at about 1 GB and evict past it. --warm-shaders builds every stage library
-// into that cache, so a full cache drops libraries the installer built and the game compiles them again in play. The
-// cap goes to 10 GiB unless the player set one: MESA_SHADER_CACHE_MAX_SIZE for Mesa, __GL_SHADER_DISK_CACHE_SIZE
-// (bytes) for NVIDIA's driver. A cap, not a reservation: the cache takes only what the pipelines need. Windows
-// drivers read neither name.
+static void mesa_cache_beside_exe(void) {
+    cache_beside_exe("MESA_SHADER_CACHE_DIR", "mesa-cache");
+    cache_beside_exe("__GL_SHADER_DISK_CACHE_PATH", "nv-cache");
+}
+
+// Both Linux drivers cap their shader cache at about 1 GB and evict past it. NVIDIA's Windows driver also honours
+// __GL_SHADER_DISK_CACHE_SIZE (bytes) alongside __GL_SHADER_DISK_CACHE_PATH (created above), and its 1 GB default
+// evicts pre-warmed stage libraries across runs. --warm-shaders builds every stage library into that cache, so a full
+// cache drops libraries the installer built and the game compiles them again in play. The cap goes to 10 GiB unless
+// the player set one: MESA_SHADER_CACHE_MAX_SIZE for Mesa, __GL_SHADER_DISK_CACHE_SIZE (bytes) for NVIDIA's driver. A
+// cap, not a reservation: the cache takes only what the pipelines need. That the NVIDIA Windows driver honours
+// __GL_SHADER_DISK_CACHE_SIZE this way is unverified.
 static void driver_cache_room(void) {
-    char mesa[256], nv[256];
-    int set_mesa = !plat_getenv("MESA_SHADER_CACHE_MAX_SIZE", mesa, sizeof mesa);
+    char nv[256];
     int set_nv = !plat_getenv("__GL_SHADER_DISK_CACHE_SIZE", nv, sizeof nv);
-    if (set_mesa) plat_setenv("MESA_SHADER_CACHE_MAX_SIZE", "10G");
     if (set_nv) plat_setenv("__GL_SHADER_DISK_CACHE_SIZE", "10737418240");
+#ifndef _WIN32
+    char mesa[256];
+    int set_mesa = !plat_getenv("MESA_SHADER_CACHE_MAX_SIZE", mesa, sizeof mesa);
+    if (set_mesa) plat_setenv("MESA_SHADER_CACHE_MAX_SIZE", "10G");
     // the variables are set inside this process, where no outside tool sees them, so the log says what the drivers get
     rt_log("vk: shader disk cache room: MESA_SHADER_CACHE_MAX_SIZE=%s, __GL_SHADER_DISK_CACHE_SIZE=%s",
            set_mesa ? "10G (set here)" : mesa, set_nv ? "10737418240 (set here)" : nv);
-}
+#else
+    rt_log("vk: shader disk cache room: __GL_SHADER_DISK_CACHE_SIZE=%s",
+           set_nv ? "10737418240 (set here)" : nv);
 #endif
+}
 
 // AMD Anti-Lag 2 on Linux (vk_antilag.c): RADV has no VK_AMD_anti_lag of its own; Mesa ships it as the implicit layer
 // VK_LAYER_MESA_anti_lag, which the loader loads only with ENABLE_LAYER_MESA_ANTI_LAG=1 (its manifest's
@@ -102,7 +120,7 @@ static void mesa_anti_lag_layer(void) {
     // Only for a player who starts with antilag = 1: the layer is chosen when the instance is made, so with antilag = 0
     // at start it is not loaded at all (and Anti-Lag 2 is not offered on RADV until a restart with it on).
     char cur[16];
-    if (cfg_bool("TOTK_ANTILAG") && !plat_getenv("ENABLE_LAYER_MESA_ANTI_LAG", cur, sizeof cur))
+    if (cfg_bool("DKB_ANTILAG") && !plat_getenv("ENABLE_LAYER_MESA_ANTI_LAG", cur, sizeof cur))
         plat_setenv("ENABLE_LAYER_MESA_ANTI_LAG", "1");
 #endif
 }
@@ -110,20 +128,18 @@ static void mesa_anti_lag_layer(void) {
 static int create_instance(void) {
     mesa_cache_beside_exe();
     mesa_anti_lag_layer();
-#ifndef _WIN32
     driver_cache_room();
-#endif
     const char *ext[28];
     uint32_t n_ext = (uint32_t)gfx_window_vk_extensions(ext, 8);
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
-    int validate = cfg_bool("TOTK_VK_VALIDATION");
+    int validate = cfg_bool("DKB_VK_VALIDATION");
     if (validate && !layer_present(layers[0])) {
-        rt_log("vk: TOTK_VK_VALIDATION set but %s is not installed; continuing without", layers[0]);
+        rt_log("vk: DKB_VK_VALIDATION set but %s is not installed; continuing without", layers[0]);
         validate = 0;
     }
     // The checkpoints also want debug utils, for the device address binding messenger (vk_crumbs.c).
     int utils = validate;
-    const char *ck = cfg_get("TOTK_GPU_CHECKPOINTS");
+    const char *ck = cfg_get("DKB_GPU_CHECKPOINTS");
     if (!utils && ck && !strcmp(ck, "1")) {
         uint32_t ni = 0;
         vkEnumerateInstanceExtensionProperties(NULL, &ni, NULL);
@@ -181,6 +197,52 @@ static int create_instance(void) {
     return 1;
 }
 
+static int name_has(const char *s, const char *sub) {
+    for (size_t n = strlen(sub); *s; s++)
+        if (!strncasecmp(s, sub, n)) return 1;
+    return 0;
+}
+
+int vk_hw_probe(unsigned *vram_mib, int *integrated, int *nvidia) {
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
+    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkInstance inst;
+    uint32_t n = 0;
+    *vram_mib = 0, *integrated = 0, *nvidia = 0;
+    if (vkCreateInstance(&ci, NULL, &inst) != VK_SUCCESS) return 0;
+    VkPhysicalDevice pd[16];
+    vkEnumeratePhysicalDevices(inst, &n, NULL);
+    if (n > 16) n = 16;
+    vkEnumeratePhysicalDevices(inst, &n, pd);
+    const char *e = cfg_get("DKB_GPU_INDEX");
+    int want = e && *e ? atoi(e) : -1, best = -1, best_score = -1;
+    const char *name = cfg_get("DKB_GPU_NAME");
+    for (uint32_t i = 0; i < n; i++) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(pd[i], &p);
+        if (name && *name && !name_has(p.deviceName, name)) continue;
+        if (p.apiVersion < VK_API_VERSION_1_3) continue;
+        int score = (int)i == want ? 100 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
+                  : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
+        if (score > best_score) best_score = score, best = (int)i;
+    }
+    if (best >= 0) {
+        VkPhysicalDeviceProperties p;
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceProperties(pd[best], &p);
+        vkGetPhysicalDeviceMemoryProperties(pd[best], &mp);
+        VkDeviceSize heap = 0;
+        for (uint32_t i = 0; i < mp.memoryHeapCount; i++)
+            if ((mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mp.memoryHeaps[i].size > heap)
+                heap = mp.memoryHeaps[i].size;
+        *vram_mib = (unsigned)(heap >> 20);
+        *integrated = p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        *nvidia = p.vendorID == 0x10DE;
+    }
+    vkDestroyInstance(inst, NULL);
+    return best >= 0;
+}
+
 static const char *const k_required_ext[] = {
     VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
     VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
@@ -211,23 +273,17 @@ static uint32_t find_gfx_family(VkPhysicalDevice pd, const VkQueueFamilyProperti
     return UINT32_MAX;
 }
 
-static int name_has(const char *s, const char *sub) {
-    for (size_t n = strlen(sub); *s; s++)
-        if (!strncasecmp(s, sub, n)) return 1;
-    return 0;
-}
-
-// First discrete GPU with Vulkan 1.3, the required extensions and a graphics+present queue; TOTK_GPU_INDEX (index) or
-// TOTK_GPU_NAME (case-insensitive part of the name) overrides.
+// First discrete GPU with Vulkan 1.3, the required extensions and a graphics+present queue; DKB_GPU_INDEX (index) or
+// DKB_GPU_NAME (case-insensitive part of the name) overrides.
 static int pick_device(void) {
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(g_vk.instance, &n, NULL);
     if (!n) { rt_log("vk: no Vulkan device"); return 0; }
     VkPhysicalDevice *pd = calloc(n, sizeof *pd);
     vkEnumeratePhysicalDevices(g_vk.instance, &n, pd);
-    const char *e = cfg_get("TOTK_GPU_INDEX");   // no fixed default: the best device when unset
+    const char *e = cfg_get("DKB_GPU_INDEX");   // no fixed default: the best device when unset
     int want = e && *e ? atoi(e) : -1;
-    const char *name = cfg_get("TOTK_GPU_NAME");
+    const char *name = cfg_get("DKB_GPU_NAME");
     int best = -1, best_score = -1;
     VkPhysicalDeviceProperties best_p = {0};
     for (uint32_t i = 0; i < n; i++) {
@@ -260,8 +316,8 @@ static int pick_device(void) {
         }
     }
     if (best < 0) {
-        if (want >= 0) rt_log("vk: TOTK_GPU_INDEX=%d is not usable (see above)", want);
-        else if (name && *name) rt_log("vk: no usable gpu matches TOTK_GPU_NAME=%s (see above)", name);
+        if (want >= 0) rt_log("vk: DKB_GPU_INDEX=%d is not usable (see above)", want);
+        else if (name && *name) rt_log("vk: no usable gpu matches DKB_GPU_NAME=%s (see above)", name);
         else rt_log("vk: no device with Vulkan 1.3 and the required extensions (see above)");
         free(pd);
         return 0;
@@ -284,6 +340,7 @@ static int pick_device(void) {
         }
     free(qp);
     rt_log("vk: using gpu %d: %s", best, g_vk.props.deviceName);
+    vk_caps_driver(g_vk.phys);   // the memory mode reads the driver (vk_caps.nvidia_prop: shadow storage on Linux)
     vk_mem_class_log(&g_vk.props, &g_vk.mem_props);
     return 1;
 }
@@ -322,7 +379,8 @@ static int create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[48];
+    enum { EXT_MAX = 51 };   // the last slot stays free for FSR 4's optional compute derivatives
+    const char *ext[EXT_MAX];
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
     // A portability implementation (MoltenVK) requires this one on every device it exposes; no feature of it is needed
@@ -370,7 +428,19 @@ static int create_device(void) {
     // buffers, so the extension and its feature are enabled, and only where the device has them. Nothing of ours uses
     // them. Without them the library refuses its context and vk_fsr4.c falls back with a log line that says so.
     int has_dbuf = 0;
+#if defined(__linux__) && defined(VK_KHR_compute_shader_derivatives)
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
+#endif
     if (vk_fsr4_wants_descriptor_buffer()) {
+#if defined(__linux__) && defined(VK_KHR_compute_shader_derivatives)
+        // Query separately so the feature struct stays out of device creation when linear derivatives are absent.
+        if (has_ext(ep, ne, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 avail = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &derivatives};
+            vkGetPhysicalDeviceFeatures2(g_vk.phys, &avail);
+        }
+#endif
         if (has_ext(ep, ne, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)) {
             has_dbuf = 1;
             ext[n_ext++] = VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME;
@@ -387,7 +457,7 @@ static int create_device(void) {
     if (has_ext(ep, ne, VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) { g_vk.has_buffer_marker = 1; ext[n_ext++] = VK_AMD_BUFFER_MARKER_EXTENSION_NAME; }
     // NVIDIA's counterpart, opt-in because every pipeline bind then carries a checkpoint command.
     {
-        const char *e = cfg_get("TOTK_GPU_CHECKPOINTS");
+        const char *e = cfg_get("DKB_GPU_CHECKPOINTS");
         if (e && !strcmp(e, "1") && has_ext(ep, ne, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME)) {
             g_vk.has_nv_checkpoints = 1;
             ext[n_ext++] = VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;
@@ -452,6 +522,15 @@ static int create_device(void) {
                 ext[n_ext++] = dx[i];
         }
     }
+    // An NVIDIA GPU on Windows: external memory and semaphores from Win32 handles, which DLSS Frame Generation through
+    // D3D12 shares its images and fence with (vk_dlssg.cpp). Asked for always: frame_gen_by can be changed while the
+    // game runs, and the device is made once.
+    int dlssg_interop = 0;
+    if (g_vk.props.vendorID == 0x10de) {
+        vk_dlssg_device_exts(ep, ne, ext, &n_ext, EXT_MAX - 1);
+        dlssg_interop = listed(ext, n_ext, "VK_KHR_external_memory_win32") &&
+                        listed(ext, n_ext, "VK_KHR_external_semaphore_win32");
+    }
     free(ep);
     const VkPhysicalDeviceFeatures *h = &c->f2.features;
     const char *miss = NULL;
@@ -479,16 +558,16 @@ static int create_device(void) {
     g_vk.has_buffer_device_address = c->f12.bufferDeviceAddress;
     g_vk.has_astc_ldr = h->textureCompressionASTC_LDR;
     {
-        const char *e = cfg_get("TOTK_FEEDBACK");
+        const char *e = cfg_get("DKB_FEEDBACK");
         int layout_ok = has_fbl && has_lr && c->fbl.attachmentFeedbackLoopLayout && c->lr.dynamicRenderingLocalRead;
         // Under RADV the feedback layout is not the default: an RX 6600 hung (ring gfx timeout, no page fault) on the
-        // first frame that used it (issue #122, a guess until a tester confirms); TOTK_FEEDBACK=layout opts back in.
+        // first frame that used it (issue #122, a guess until a tester confirms); DKB_FEEDBACK=layout opts back in.
         int layout_wanted = e && !strcmp(e, "layout") ? 1 : !vk_caps.radv;
         g_vk.feedback = e && !strcmp(e, "0") ? VK_FEEDBACK_OFF
                       : layout_ok && layout_wanted && !(e && !strcmp(e, "restart")) ? VK_FEEDBACK_LAYOUT : VK_FEEDBACK_RESTART;
         rt_log("vk: feedback loops: %s (attachmentFeedbackLoopLayout %d, dynamicRenderingLocalRead %d)",
                g_vk.feedback == VK_FEEDBACK_LAYOUT ? "feedback layout + by-region barrier"
-               : g_vk.feedback == VK_FEEDBACK_RESTART ? "pass restart + full barrier" : "off (TOTK_FEEDBACK=0)",
+               : g_vk.feedback == VK_FEEDBACK_RESTART ? "pass restart + full barrier" : "off (DKB_FEEDBACK=0)",
                has_fbl && c->fbl.attachmentFeedbackLoopLayout, has_lr && c->lr.dynamicRenderingLocalRead);
     }
 
@@ -504,17 +583,33 @@ static int create_device(void) {
     }
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
+#if defined(__linux__) && defined(VK_KHR_compute_shader_derivatives)
+    int enable_linear_derivatives = derivatives.computeDerivativeGroupLinear &&
+                                    c->dbuf.descriptorBuffer && c->f12.bufferDeviceAddress;
+    if (enable_linear_derivatives) {
+        ext[di.enabledExtensionCount++] = VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME;
+        derivatives.computeDerivativeGroupQuads = VK_FALSE;
+        derivatives.pNext = &c->f2;
+        di.pNext = &derivatives;
+    }
+#endif
     VkResult r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
     free(c);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
+#if defined(__linux__) && defined(VK_KHR_compute_shader_derivatives)
+    vk_fsr4_linear_derivatives(enable_linear_derivatives);
+#endif
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
     if (g_vk.xfer_family != g_vk.gfx_family) vkGetDeviceQueue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
     else { g_vk.xfer_queue = g_vk.gfx_queue; g_vk.xfer_shared = 1; }
 
-    VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+    VkPhysicalDeviceIDProperties idp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
+                                                           .pNext = &idp};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &emh};
     vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
     g_vk.min_imported_host_alignment = (uint32_t)emh.minImportedHostPointerAlignment;
+    vk_dlssg_device(g_vk.phys, g_vk.device, g_vk.gfx_family, idp.deviceLUID, idp.deviceLUIDValid, dlssg_interop);
     vk_caps_init(&g_vk);
 
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.device, .instance = g_vk.instance,

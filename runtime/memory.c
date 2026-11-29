@@ -51,7 +51,7 @@
 #endif
 #define ALIAS_PAGES (ALIAS_SIZE / PAGE)
 static uint64_t alias_page_count = ALIAS_PAGES;   // pages of the alias region actually reserved (macOS may take fewer)
-// Application pool: Switch 2 games are said to get about 9 GiB of the 12 (not measured on hardware; TOTK_APP_POOL
+// Application pool: Switch 2 games are said to get about 9 GiB of the 12 (not measured on hardware; DKB_APP_POOL
 // overrides). TotK's retail Switch 1 pool was 0xCD500000.
 #define DEFAULT_POOL (9 * GiB)
 #define SYSTEM_RESOURCE_BUDGET (32ull << 20)
@@ -93,11 +93,12 @@ static int reserve_at(uint64_t at, uint64_t size, int watch) { return plat_mem_r
 // every commit, decommit and protection change here. A region stays thawed for FRZ_HOLD_MS after a mem_thaw: a file
 // read still in flight writes its buffer later. frz_lock is a leaf lock: nothing reads or writes guest memory under it,
 // and the guarded pages below take it last (their lock order is written down there).
-// frz[r] is FRZ_WHOLE for a region that was committed throughout at its freeze, FRZ_HOLES for one with reserved holes.
+// frz[r] is FRZ_WHOLE for a region that was committed throughout at its freeze, FRZ_HOLES for one with reserved holes,
+// and FRZ_EMPTY for an all-reserved region (no committed pages, frozen under DKB_FRZ_LAZY=1 with zero protection calls).
 #define FRZ_SHIFT 21
 #define FRZ_SIZE (1ull << FRZ_SHIFT)
 #define FRZ_HOLD_MS 5000u
-enum { FRZ_HOLES = 1, FRZ_WHOLE = 2 };
+enum { FRZ_HOLES = 1, FRZ_WHOLE = 2, FRZ_EMPTY = 3 };
 static volatile uint8_t frz[RT_ADDRESS_LIMIT >> FRZ_SHIFT];
 static uint32_t thaw_ms[RT_ADDRESS_LIMIT >> FRZ_SHIFT];   // frz_lock: GetTickCount of the last thaw request, 0 never
 static volatile int32_t nfrz;
@@ -108,19 +109,25 @@ static volatile int64_t frz_count[4];   // freezes; thaws by a write fault, by m
 // or a lazy-heap hole (or more runs than freeze_locked keeps, or a failed protection change).
 enum { FRZ_NO_GUARD, FRZ_NO_HELD, FRZ_NO_NEVER, FRZ_NO_STATE };
 static volatile int64_t frz_refused[MEM_FRZ_NO_N];
-// TOTK_FRZ_WHOLE=0 (an A/B of the thaw, TOTK_TRACE=perf shows the difference): every region is thawed the way one with
+// DKB_FRZ_WHOLE=0 (an A/B of the thaw, DKB_TRACE=perf shows the difference): every region is thawed the way one with
 // holes is, a query per read-only run, from the bottom up. Read at the first freeze (frz_lock), before which nothing
 // is thawed.
 static int frz_whole = -1;
+// DKB_FRZ_LAZY=1 (default): allow freezing idle 2 MiB regions containing lazy-heap reserved holes as FRZ_HOLES
+// (protecting only their committed pages, committing no new memory). lazy_commit_thaw thaws the region if a lazy-heap
+// fault or mem_touch ever commits a hole inside it; frz_active serializes against a concurrent freeze_locked scan.
+static int frz_lazy = -1;
+static volatile int32_t frz_active;
 // Regions that hold sealed pages (vk_memory.c, the lazy write-back) are never frozen: a freeze would make a sealed page
 // readable. Set under frz_lock by mem_freeze_exclude and never cleared. thaw_hook is the back end's: it unseals the
 // pages of a range before a kernel write into it (a file read), which fails on a sealed page as on a read-only one.
 static volatile uint8_t frz_never[RT_ADDRESS_LIMIT >> FRZ_SHIFT];
 static void (*thaw_hook)(uint64_t a, uint64_t n);
+static void (*decommit_hook)(uint64_t a, uint64_t n);
 
 static int heap_lazy(void);
 
-// frz_lock, with the time a thread waits for it recorded as an operation in flight (TOTK_TRACE=perf): a thaw of a
+// frz_lock, with the time a thread waits for it recorded as an operation in flight (DKB_TRACE=perf): a thaw of a
 // whole pool holds the lock while it runs, and every write fault into a frozen region and every file read waits for it.
 static void frz_lock_take(void) {
     if (plat_mutex_trylock(&frz_lock)) return;
@@ -144,15 +151,15 @@ static void thaw_locked(uint64_t r, int why, int writable) {
     if (!f) return;
     uint64_t a = r << FRZ_SHIFT, end = a + FRZ_SIZE, b;
     // A region committed throughout at its freeze is still committed throughout and read-only: nothing decommits a page
-    // or changes its protection without thawing first (commit, decommit and protect below), the lazy heap's fault handler
-    // and mem_touch commit reserved pages only, and the one race left (win32.c lazy_commit) can only make a page
-    // read-write again. A guard that makes one of its pages PAGE_NOACCESS (mem_guard_own, mem_probe_protect) marks the
+    // or changes its protection without thawing first (commit, decommit and protect below), and the lazy heap's fault
+    // handler and mem_touch thaw the region before they commit a reserved page (lazy_commit_thaw), which a region
+    // committed throughout has none of anyway. A guard that makes one of its pages PAGE_NOACCESS (mem_guard_own, mem_probe_protect) marks the
     // region FRZ_HOLES under frz_lock first, so a FRZ_WHOLE region holds no guarded page. So one protection change
     // thaws it, with no query. A query would report the whole run of
     // read-only pages after the address, all the frozen regions above it, and on Windows its cost grows with that run:
     // with a query per region, a layer exit's thaw of the 450 MiB terrain pool (vk_pool_fini, 226 regions) took 50 to
     // 100 ms under frz_lock, and the replay thread's next write-watch query waited for all of it.
-    if (writable || (f == FRZ_WHOLE && plat_mem_protect(a, FRZ_SIZE, PLAT_PROT_RW))) a = end;
+    if (writable || f == FRZ_EMPTY || (f == FRZ_WHOLE && plat_mem_protect(a, FRZ_SIZE, PLAT_PROT_RW))) a = end;
     // Otherwise the read-only runs only: freeze_locked left reserved holes (heap pages given back) as they were, and the
     // guarded pages, PAGE_NOACCESS, stay so. Every committed page of a frozen region was read-write at the freeze, and
     // mapping changes thaw before they run, so these are all ours.
@@ -220,6 +227,10 @@ void mem_freeze_exclude(uint64_t a, uint64_t n) {
 
 void mem_thaw_hook(void (*fn)(uint64_t a, uint64_t n)) { thaw_hook = fn; }
 
+void mem_decommit_hook(void (*fn)(uint64_t a, uint64_t n)) {
+    __atomic_store_n(&decommit_hook, fn, __ATOMIC_RELEASE);
+}
+
 static int prb_mode;
 static int (*volatile own_hook)(uint64_t page, int write, uint64_t rip, int kernel);
 static void prb_release(uint64_t a, uint64_t n, uintptr_t caller, int counted);
@@ -239,33 +250,45 @@ void mem_thaw_keep(uint64_t a, uint64_t n) {
 }
 
 static int prb_held(uint64_t a, uint64_t n);
+static int prb_all_own(uint64_t a, uint64_t b);
 
-// frz_lock held exclusively. Makes the committed pages of region r read-only when every one of them is read-write;
-// reserved holes (heap pages given back) stay as they are, and thaw_locked finds the read-only runs again. Returns
-// FRZ_WHOLE when the region is one committed run, FRZ_HOLES when it has holes, 0 when it was refused. A region with a
-// guarded page (GPU-owned or the read probe's, below) is refused: such a page is PAGE_NOACCESS, which the query sees,
-// or claimed and read-write for a moment while a thread settles it, which prb_held sees. Guards change protections
-// under frz_lock only, so none lands between the query and the protection change here.
+// frz_lock held exclusively. Makes the committed read-write pages of region r read-only; reserved holes (heap pages
+// given back, or lazy-heap holes under DKB_FRZ_LAZY=1) and settled GPU-owned PAGE_NOACCESS pages (under DKB_FRZ_LAZY=1)
+// stay as they are, and thaw_locked restores only the read-only runs. Returns FRZ_WHOLE when the region is one
+// committed run, FRZ_HOLES when it has holes or owned pages, FRZ_EMPTY when all reserved, 0 when refused. A region with
+// a claimed (PRB_BUSY) or read-probe (PRB_ON) page is refused. Guards change protections under frz_lock only, so none
+// lands between the query and the protection change here.
 // *why (when 0 is returned): the FRZ_NO_ reason, for mem_freeze's counts.
 static int freeze_locked(uint64_t r, int *why) {
-    uint64_t a = r << FRZ_SHIFT, end = a + FRZ_SIZE, run[16][2];
+    uint64_t a = r << FRZ_SHIFT, end = a + FRZ_SIZE, run[256][2];
     int n = 0;
-    if (prb_held(a, FRZ_SIZE)) return *why = FRZ_NO_GUARD, 0;
+    int held = prb_held(a, FRZ_SIZE);
+    if (held == 2 || (held == 1 && !frz_lazy)) return *why = FRZ_NO_GUARD, 0;
     for (uint64_t x = a, y; x < end; x = y) {
         int st = plat_mem_state(x, end, &y);
-        if (st >= PLAT_PROT_NONE) {
-            if (st != PLAT_PROT_RW || n == 16) return *why = FRZ_NO_STATE, 0;
+        if (st == PLAT_PROT_RW) {
+            // Cap fragmented PRB_OWN regions at 32 runs so freeze/thaw does not run hundreds of VirtualProtect calls
+            // under frz_lock.
+            if (n == 256 || (held && n == 32)) return *why = FRZ_NO_STATE, 0;
             run[n][0] = x, run[n][1] = y, n++;
-        } else if (st != PLAT_MEM_RESERVED || (heap_lazy() && x >= L.heap.base && x < L.heap.base + heap_size))
+        } else if (st == PLAT_PROT_NONE) {
+            if (!frz_lazy || !held || !prb_all_own(x, y)) return *why = FRZ_NO_STATE, 0;
+        } else if (st >= PLAT_PROT_NONE) {
             return *why = FRZ_NO_STATE, 0;
-        // (a lazy-heap hole may be committed by fault_veh at any moment, so such a region is never frozen)
+        } else if (st != PLAT_MEM_RESERVED || (!frz_lazy && heap_lazy() && x >= L.heap.base && x < L.heap.base + heap_size))
+            return *why = FRZ_NO_STATE, 0;
+        // (with DKB_FRZ_LAZY=1, lazy-heap holes stay reserved and lazy_commit_thaw / touch_query thaw the region if
+        // any hole is later committed; settled PRB_OWN pages stay PAGE_NOACCESS and thaw_locked leaves them alone)
     }
     for (int i = 0; i < n; i++)
         if (!plat_mem_protect(run[i][0], run[i][1] - run[i][0], PLAT_PROT_READ)) {
             while (i--) plat_mem_protect(run[i][0], run[i][1] - run[i][0], PLAT_PROT_RW);
             return *why = FRZ_NO_STATE, 0;
         }
-    if (!n) return *why = FRZ_NO_STATE, 0;
+    if (!n) {
+        if (!frz_lazy) return *why = FRZ_NO_STATE, 0;
+        return held ? FRZ_HOLES : FRZ_EMPTY;
+    }
     return n == 1 && run[0][0] == a && run[0][1] == end && frz_whole ? FRZ_WHOLE : FRZ_HOLES;
 }
 
@@ -276,19 +299,29 @@ int mem_freeze(uint64_t a) {
     int op = plat_op_begin(PLAT_OP_FREEZE, a, FRZ_SIZE);
     frz_lock_take();
     if (frz_whole < 0) {
-        const char *e = cfg_get("TOTK_FRZ_WHOLE");
+        const char *e = cfg_get("DKB_FRZ_WHOLE");
         frz_whole = !(e && !strcmp(e, "0"));
-        if (!frz_whole) rt_log("mem: frozen regions are thawed with a query per read-only run (TOTK_FRZ_WHOLE=0)");
+        if (!frz_whole) rt_log("mem: frozen regions are thawed with a query per read-only run (DKB_FRZ_WHOLE=0)");
+    }
+    if (frz_lazy < 0) {
+        const char *e = cfg_get("DKB_FRZ_LAZY");
+        frz_lazy = !(e && !strcmp(e, "0"));
+        if (!frz_lazy) rt_log("mem: regions with lazy-heap reserved holes stay unfrozen (DKB_FRZ_LAZY=0)");
     }
     int why = -1;
     if (frz[r]) ok = 1;
     else if (frz_never[r]) why = FRZ_NO_NEVER;
     else if (thaw_ms[r] && (int32_t)((uint32_t)plat_now_ms() - thaw_ms[r]) < (int32_t)FRZ_HOLD_MS) why = FRZ_NO_HELD;   // |1 may be ahead
-    else if ((how = freeze_locked(r, &why))) {
-        __atomic_store_n(&frz[r], (uint8_t)how, __ATOMIC_RELEASE);
-        plat_inc32(&nfrz);
-        plat_inc64(&frz_count[0]);
-        ok = 1;
+    else {
+        __atomic_store_n(&frz_active, 1, __ATOMIC_SEQ_CST);
+        how = freeze_locked(r, &why);
+        if (how) {
+            __atomic_store_n(&frz[r], (uint8_t)how, __ATOMIC_RELEASE);
+            plat_inc32(&nfrz);
+            plat_inc64(&frz_count[0]);
+            ok = 1;
+        }
+        __atomic_store_n(&frz_active, 0, __ATOMIC_RELEASE);
     }
     if (!ok && why >= 0) plat_inc64(&frz_refused[why]);
     plat_mutex_unlock(&frz_lock);
@@ -298,7 +331,7 @@ int mem_freeze(uint64_t a) {
 
 int mem_frozen(uint64_t a) { return a < RT_ADDRESS_LIMIT && __atomic_load_n(&frz[a >> FRZ_SHIFT], __ATOMIC_ACQUIRE); }
 
-// ---- read probe (TOTK_STAGED_READ_PROBE=1, off by default; Windows only)
+// ---- read probe (DKB_STAGED_READ_PROBE=1, off by default; Windows only)
 // Whether anything on the CPU reads the bytes the GPU writes into a staged pool (vk_memory.c staged mirror): once the
 // completion thread has copied a submission's write-back bytes into guest memory (staged_wb_done), their pages become
 // PAGE_NOACCESS (mem_probe_protect). The first access to such a page faults into probe_fault (win32.c fault_veh), which
@@ -309,7 +342,7 @@ int mem_frozen(uint64_t a) { return a < RT_ADDRESS_LIMIT && __atomic_load_n(&frz
 // as readable. Diagnostic only: protection changes cost time on every page of every write-back.
 // Per page: 0 not protected; PRB_BUSY while a thread changes the page's protection (the others wait for it to end);
 // PRB_ON | lo << 12 | (hi - 1), the bytes [lo, hi) of the page the write-backs wrote since it was protected; PRB_OWN,
-// a page whose GPU-written bytes are only in a VRAM mirror (vk_memory.c staged mirror, TOTK_STAGED_WB=fault, below).
+// a page whose GPU-written bytes are only in a VRAM mirror (vk_memory.c staged mirror, DKB_STAGED_WB=fault, below).
 #define PRB_CHUNK_SHIFT 28
 #define PRB_PER_CHUNK (1u << (PRB_CHUNK_SHIFT - 12))
 #define PRB_ON 0x80000000u
@@ -339,13 +372,29 @@ static uint32_t *prb_slot(uint64_t a) {
 }
 
 // Whether a page of [a, a+n) (inside one chunk of states) is guarded or claimed (freeze_locked).
+// Returns: 0 none, 1 only settled PRB_OWN pages, 2 a claimed (PRB_BUSY) or read-probe (PRB_ON) page.
 static int prb_held(uint64_t a, uint64_t n) {
     if (a >= RT_ADDRESS_LIMIT) return 0;
     const uint32_t *c = __atomic_load_n(&prb[a >> PRB_CHUNK_SHIFT], __ATOMIC_ACQUIRE);
     if (!c) return 0;
-    for (uint64_t p = a; p < a + n; p += PAGE)
-        if (__atomic_load_n(&c[(p >> 12) & (PRB_PER_CHUNK - 1)], __ATOMIC_ACQUIRE)) return 1;
-    return 0;
+    int own = 0;
+    for (uint64_t p = a; p < a + n; p += PAGE) {
+        uint32_t v = __atomic_load_n(&c[(p >> 12) & (PRB_PER_CHUNK - 1)], __ATOMIC_ACQUIRE);
+        if (!v) continue;
+        if (v != PRB_OWN) return 2;
+        own = 1;
+    }
+    return own;
+}
+
+// Whether every page of [a, b) (inside one chunk of states) is a settled GPU-owned page (PRB_OWN).
+static int prb_all_own(uint64_t a, uint64_t b) {
+    if (a >= RT_ADDRESS_LIMIT) return 0;
+    const uint32_t *c = __atomic_load_n(&prb[a >> PRB_CHUNK_SHIFT], __ATOMIC_ACQUIRE);
+    if (!c) return 0;
+    for (uint64_t p = a; p < b; p += PAGE)
+        if (__atomic_load_n(&c[(p >> 12) & (PRB_PER_CHUNK - 1)], __ATOMIC_ACQUIRE) != PRB_OWN) return 0;
+    return 1;
 }
 
 // Claims the page's state: waits out another thread's change, then swaps in PRB_BUSY. Returns the value it replaced.
@@ -370,7 +419,8 @@ static void prb_record(int kind, uint64_t addr, uint32_t v, int write, int guest
 // The guarded pages and the frozen regions (frz_lock). A guarded page lies in a frozen region when its guard came after
 // the freeze: mem_guard_own, mem_guard_own_range and mem_probe_protect make it PAGE_NOACCESS under frz_lock and mark a
 // FRZ_WHOLE region FRZ_HOLES (frz_holes_locked), so the region's thaw queries its read-only runs and leaves the page
-// alone instead of making the whole 2 MiB read-write; freeze_locked refuses a region that holds one. Every protection
+// alone instead of making the whole 2 MiB read-write; freeze_locked freezes a region that holds one only as FRZ_HOLES, under
+// DKB_FRZ_LAZY=1 and with every guarded page settled (owned, not claimed nor read-probed), and refuses it otherwise. Every protection
 // change of a guarded page is made under frz_lock, as thaws and freezes make their query and protection changes under
 // it, so neither runs between the other's query and protection change:
 // - a page the read probe opens goes back to what it would be without the probe (prb_unprotect): read-only in a
@@ -474,13 +524,13 @@ int mem_probe_on(void) {
     if (!prb_mode) {
         int on = 0;
 #ifdef _WIN32
-        const char *e = cfg_get("TOTK_STAGED_READ_PROBE");
+        const char *e = cfg_get("DKB_STAGED_READ_PROBE");
         on = e && *e && strcmp(e, "0");
         if (on) {
             plat_mem_probe_hooks(probe_fault, probe_marked, probe_release);
             atexit(probe_atexit);   // the totals: vk_mem_shutdown does not run when the game exits on its own
             rt_log("mem: read probe: pages of staged write-backs are made PAGE_NOACCESS after the fence, and each first "
-                   "access is counted (TOTK_STAGED_READ_PROBE)");
+                   "access is counted (DKB_STAGED_READ_PROBE)");
         }
 #endif
         prb_mode = on ? 1 : -1;
@@ -535,37 +585,55 @@ void mem_probe_protect(uint64_t a, uint64_t n) {
     }
 }
 
-// A runtime read that should not lift the probe (vk_memory.c staged_upload's copy of re-sent pages): each protected
-// page is opened, copied and protected again, the other threads waiting meanwhile. Counted apart from the faults.
+// A runtime read that should not lift the probe (vk_memory.c staged_upload's copy of re-sent pages): consecutive
+// unguarded pages (and whole chunks with no guards) are copied in one memcpy; each guarded page is opened, copied and
+// protected again, the other threads waiting meanwhile. Counted apart from the faults.
 void mem_probe_copy(void *dst, uint64_t src, uint64_t n) {
     uint8_t *d = dst;
-    for (uint64_t a = src; a < src + n;) {
-        uint64_t p = a & ~(PAGE - 1), e = p + PAGE < src + n ? p + PAGE : src + n;
-        uint32_t *s = prb_slot(p);
-        if (s && __atomic_load_n(s, __ATOMIC_ACQUIRE)) {
-            uint32_t v = prb_claim(s);
-            int g = (v & PRB_ON) || v == PRB_OWN;
-            if (g) {
-                frz_lock_take();
-                plat_mem_protect(p, PAGE, PLAT_PROT_READ);
-                plat_mutex_unlock(&frz_lock);
-                prb_add(&prb_acc[0].own_reads, 1);
-            }
-            memcpy(d, (const void *)(uintptr_t)a, e - a);
-            if (g) {   // under frz_lock: a thaw that ran meanwhile may have made the page read-write (above)
-                frz_lock_take();
-                plat_mem_protect(p, PAGE, PLAT_PROT_NONE);
-                plat_mutex_unlock(&frz_lock);
-            }
-            __atomic_store_n(s, v, __ATOMIC_RELEASE);
-        } else {
-            memcpy(d, (const void *)(uintptr_t)a, e - a);
+    uint64_t end = src + n;
+    for (uint64_t a = src; a < end;) {
+        uint64_t ci = a >> PRB_CHUNK_SHIFT;
+        uint64_t cend = a < RT_ADDRESS_LIMIT ? ((ci + 1) << PRB_CHUNK_SHIFT) : end;
+        if (cend > end) cend = end;
+        uint32_t *c = a < RT_ADDRESS_LIMIT ? __atomic_load_n(&prb[ci], __ATOMIC_ACQUIRE) : NULL;
+        if (!c) {
+            memcpy(d, (const void *)(uintptr_t)a, cend - a);
+            d += cend - a, a = cend;
+            continue;
         }
+        uint64_t run = a;
+        while (a < cend) {
+            uint64_t p = a & ~(PAGE - 1), e = p + PAGE < cend ? p + PAGE : cend;
+            if (__atomic_load_n(&c[(p >> 12) & (PRB_PER_CHUNK - 1)], __ATOMIC_ACQUIRE)) break;
+            a = e;
+        }
+        if (a > run) {
+            memcpy(d, (const void *)(uintptr_t)run, a - run);
+            d += a - run;
+            continue;
+        }
+        uint64_t p = a & ~(PAGE - 1), e = p + PAGE < cend ? p + PAGE : cend;
+        uint32_t *s = &c[(p >> 12) & (PRB_PER_CHUNK - 1)];
+        uint32_t v = prb_claim(s);
+        int g = (v & PRB_ON) || v == PRB_OWN;
+        if (g) {
+            frz_lock_take();
+            plat_mem_protect(p, PAGE, PLAT_PROT_READ);
+            plat_mutex_unlock(&frz_lock);
+            prb_add(&prb_acc[0].own_reads, 1);
+        }
+        memcpy(d, (const void *)(uintptr_t)a, e - a);
+        if (g) {   // under frz_lock: a thaw that ran meanwhile may have made the page read-write (above)
+            frz_lock_take();
+            plat_mem_protect(p, PAGE, PLAT_PROT_NONE);
+            plat_mutex_unlock(&frz_lock);
+        }
+        __atomic_store_n(s, v, __ATOMIC_RELEASE);
         d += e - a, a = e;
     }
 }
 
-// ---- GPU-owned pages (vk_memory.c staged mirror, TOTK_STAGED_WB=fault)
+// ---- GPU-owned pages (vk_memory.c staged mirror, DKB_STAGED_WB=fault)
 // The same page states and fault path as the read probe: an owned page is PAGE_NOACCESS, and its first access (or a
 // kernel-path release) calls the hook with the page made read-write and its state PRB_BUSY; the hook copies the
 // GPU's bytes in and calls mem_guard_clear. The callers keep their own lock around the state changes of a page that
@@ -720,6 +788,24 @@ void mem_freeze_refusals(uint64_t out[MEM_FRZ_NO_N]) {
     for (int i = 0; i < MEM_FRZ_NO_N; i++) out[i] = (uint64_t)plat_xchg64(&frz_refused[i], 0);
 }
 
+// Called before (post == 0) and after (post == 1) fault_veh or lazy_fill commits a lazy-heap chunk [a, a+n).
+// With DKB_FRZ_LAZY, a frozen FRZ_HOLES region may contain reserved holes: thawing before the commit prevents
+// read-write pages from appearing inside a frozen region, and the post check (paired with frz_active's SEQ_CST store
+// in mem_freeze) catches a concurrent freeze_locked that scanned the hole before the commit landed.
+static void lazy_commit_thaw(uint64_t a, uint64_t n, int post) {
+    if (!n || a >= RT_ADDRESS_LIMIT) return;
+    if (post) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint64_t r0 = a >> FRZ_SHIFT;
+    uint64_t r1 = (a + n - 1 < RT_ADDRESS_LIMIT ? a + n - 1 : RT_ADDRESS_LIMIT - 1) >> FRZ_SHIFT;
+    int need = post && __atomic_load_n(&frz_active, __ATOMIC_ACQUIRE) != 0;
+    for (uint64_t r = r0; !need && r <= r1; r++)
+        if (__atomic_load_n(&frz[r], __ATOMIC_ACQUIRE)) need = 1;
+    if (!need) return;
+    frz_lock_take();
+    thaw_range_locked(a, n, 1);
+    plat_mutex_unlock(&frz_lock);
+}
+
 // The first write into a frozen region thaws it and retries. A fault in a region another thread thawed meanwhile
 // retries too; any other fault goes on to the crash handler.
 // The platform's write-fault hook (plat_mem_fault_hook): 1 retries the write.
@@ -731,7 +817,7 @@ static int thaw_fault(uint64_t a) {
     thaw_locked(a >> FRZ_SHIFT, 1, 0);
     plat_mutex_unlock(&frz_lock);
     plat_op_end(op, 0);
-    if (was) return 1;
+    if (was == FRZ_WHOLE || was == FRZ_HOLES) return 1;
     uint64_t end;
     return plat_mem_state(a & ~(PAGE - 1), (a & ~(PAGE - 1)) + PAGE, &end) == PLAT_PROT_RW;
 }
@@ -752,6 +838,8 @@ static void decommit(uint64_t a, uint64_t n, const char *what) {
     int ok = !n || plat_mem_decommit(a, n);
     plat_mutex_unlock(&frz_lock);
     if (!ok) rt_fatal("memory: decommit %s %#llx+%#llx failed", what, (unsigned long long)a, (unsigned long long)n);
+    void (*fn)(uint64_t, uint64_t) = __atomic_load_n(&decommit_hook, __ATOMIC_ACQUIRE);
+    if (n && fn) fn(a, n);
 }
 
 static void protect(uint64_t a, uint64_t n, int prot, const char *what) {
@@ -765,18 +853,18 @@ static void protect(uint64_t a, uint64_t n, int prot, const char *what) {
 // The process is re-run when a region is taken: Windows places DLLs, heaps and thread stacks at random addresses,
 // and a fresh process gets a fresh layout.
 static void reexec_or_fail(const char *what) {
-    const char *e = cfg_get("TOTK_REEXEC");
+    const char *e = cfg_get("DKB_REEXEC");
     int n = e ? atoi(e) : 0;
     if (n >= REEXEC_LIMIT) rt_fatal("memory: %s is not free after %d attempts", what, n);
     char buf[16];
     snprintf(buf, sizeof buf, "%d", n + 1);
-    plat_setenv("TOTK_REEXEC", buf);
+    plat_setenv("DKB_REEXEC", buf);
     plat_reexec();
 }
 
 void mem_init(void) {
     if (L.pool) return;
-    const char *ran = cfg_get("TOTK_REEXEC");
+    const char *ran = cfg_get("DKB_REEXEC");
     if (ran && *ran && atoi(ran)) rt_log("mem: re-ran the process %d time%s for a free address space", atoi(ran),
                                           atoi(ran) == 1 ? "" : "s");
     // Fixed window: modules, kernel region, host-function addresses. The window's ends come from rt_layout, never from
@@ -819,12 +907,13 @@ void mem_init(void) {
 #endif
 
     plat_mem_fault_hook(thaw_fault);   // before the crash handler
+    plat_mem_lazy_commit_hook(lazy_commit_thaw);
     alias_pages = calloc(alias_page_count, 1);
     if (!alias_pages) rt_fatal("memory: cannot allocate the alias page map");
-    // totk.ini is read here, once the address space is claimed and before the first setting: the pool size below
-    // depends on TOTK_APP_POOL and on the resolution settings (resolution.c decides them once, on this first call).
+    // dkb.ini is read here, once the address space is claimed and before the first setting: the pool size below
+    // depends on DKB_APP_POOL and on the resolution settings (resolution.c decides them once, on this first call).
     cfg_init();
-    const char *pool = cfg_get("TOTK_APP_POOL");
+    const char *pool = cfg_get("DKB_APP_POOL");
     L = (RtGuestLayout){
         .aslr = {low, RT_ADDRESS_LIMIT - low},
         .stack = {low + STACK_OFF, STACK_SIZE},
@@ -834,12 +923,12 @@ void mem_init(void) {
         .hostfn = {RT_HOSTFN_BASE, RT_HOSTFN_SIZE},
         .pool = pool ? strtoull(pool, NULL, 0) : DEFAULT_POOL + res_heap_extra_bytes(),   // resolution.c
     };
-    if (!L.pool) rt_fatal("memory: TOTK_APP_POOL is 0");
+    if (!L.pool) rt_fatal("memory: DKB_APP_POOL is 0");
 }
 
 const RtGuestLayout *mem_layout(void) { return &L; }
 
-// ---- commit report (TOTK_MEM_REPORT=N, and once at exit from perf_summary_flush in perf.c)
+// ---- commit report (DKB_MEM_REPORT=N, and once at exit from perf_summary_flush in perf.c)
 // Says where the process's commit goes: one plat_mem_walk, each committed run added to the bucket of the address range
 // it starts in. The bounds are the ones mem_init set (L, mods_lo, mods_hi never change afterwards), so no lock is
 // taken; the walk itself takes none either, so a game thread holding frz_lock or lock cannot block it.
@@ -880,7 +969,7 @@ void mem_commit_report(const char *when) {
 static uint64_t written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !size) return 0;
     if (!watched(addr, size)) return UINT64_MAX;
-    uint64_t ph = perf_ph_begin();   // TOTK_TRACE=perf: a part of the replay (perf.c ph_frame)
+    uint64_t ph = perf_ph_begin();   // DKB_TRACE=perf: a part of the replay (perf.c ph_frame)
     uint64_t n = plat_mem_written(addr, size, pages, max, reset);
     perf_ph_end(PERF_PH_WW, ph);
     return n;
@@ -904,12 +993,12 @@ static int overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) { return a <
 static int inside(uint64_t a, uint64_t n, RtRange r) { return a >= r.base && n <= r.size && a - r.base <= r.size - n; }
 
 // ---- 0x01 SetHeapSize
-// TOTK_HEAP_LAZY=1 (Windows only, ignored elsewhere): the heap stays reserved and its pages are committed when touched,
+// DKB_HEAP_LAZY=1 (Windows only, ignored elsewhere): the heap stays reserved and its pages are committed when touched,
 // so the commit charge follows what the game uses instead of what it asked for.
 static int heap_lazy(void) {
 #ifdef _WIN32
     static int on = -1;
-    if (on < 0) on = cfg_bool("TOTK_HEAP_LAZY");
+    if (on < 0) on = cfg_bool("DKB_HEAP_LAZY");
     return on;
 #else
     return 0;
@@ -922,15 +1011,18 @@ static int heap_lazy(void) {
 // only save later write-watch queries: such a range stays reserved, and the caller must not mark it committed).
 static int touch_query(uint64_t s, uint64_t e, int must) {
     int op = plat_op_begin(PLAT_OP_TOUCH, s, e - s);
-    frz_lock_take();   // freeze_locked refuses regions with holes, so a commit here never lands in a frozen one
+    frz_lock_take();
     for (uint64_t x = s, y; x < e; x = y) {
         int st = plat_mem_state(x, e, &y);
-        if (st == PLAT_MEM_RESERVED && !plat_mem_commit(x, y - x)) {
-            plat_mutex_unlock(&frz_lock);
-            if (must)
-                rt_fatal("memory: lazy heap commit %#llx+%#llx failed", (unsigned long long)x, (unsigned long long)(y - x));
-            plat_op_end(op, 0);
-            return 0;
+        if (st == PLAT_MEM_RESERVED) {
+            thaw_range_locked(x, y - x, 3);   // DKB_FRZ_LAZY: thaw any frozen FRZ_HOLES region before committing
+            if (!plat_mem_commit(x, y - x)) {
+                plat_mutex_unlock(&frz_lock);
+                if (must)
+                    rt_fatal("memory: lazy heap commit %#llx+%#llx failed", (unsigned long long)x, (unsigned long long)(y - x));
+                plat_op_end(op, 0);
+                return 0;
+            }
         }
     }
     plat_mutex_unlock(&frz_lock);
@@ -938,17 +1030,17 @@ static int touch_query(uint64_t s, uint64_t e, int must) {
     return 1;
 }
 
-// TOTK_TOUCH_MAP: 1 (default) lets mem_touch skip the chunks the platform's commit map knows to be committed
+// DKB_TOUCH_MAP: 1 (default) lets mem_touch skip the chunks the platform's commit map knows to be committed
 // (plat_mem_lazy_run), 0 queries every chunk as before, verify queries the known chunks as well and logs each one found
 // reserved (then commits it). Windows only, like the lazy heap.
 #ifdef _WIN32
 static int touch_map(void) {
     static int mode = -1;
     if (mode < 0) {
-        const char *e = cfg_get("TOTK_TOUCH_MAP");
+        const char *e = cfg_get("DKB_TOUCH_MAP");
         int m = !e || !*e ? 1 : !strcmp(e, "verify") ? 2 : strcmp(e, "0") != 0;
         if (m != 1 && heap_lazy())
-            rt_log("mem: mem_touch %s (TOTK_TOUCH_MAP=%s)", m ? "checks the commit map against VirtualQuery" :
+            rt_log("mem: mem_touch %s (DKB_TOUCH_MAP=%s)", m ? "checks the commit map against VirtualQuery" :
                    "queries every chunk", e);
         mode = m;
     }
@@ -966,7 +1058,7 @@ void mem_touch_stats(uint64_t out[4]) {
 
 // Commits the reserved pages of [a, a+n) that lie in the guest heap, in 64 KiB chunks, before something other than the
 // CPU (a kernel file read, a driver importing host memory) accesses them: those accesses fail on a reserved page
-// instead of faulting into fault_veh. Committed pages are left alone. No-op without TOTK_HEAP_LAZY.
+// instead of faulting into fault_veh. Committed pages are left alone. No-op without DKB_HEAP_LAZY.
 // Chunks the platform's commit map knows (every chunk the fault handler or an earlier mem_touch committed) are skipped
 // without a system call; only the others are queried with plat_mem_state, whose VirtualQuery reports the whole run of
 // like pages after the address and so costs more the longer the committed stretch around the pool (win32.c lazy_map).
@@ -982,9 +1074,9 @@ static int touch_range(uint64_t a, uint64_t n, int must);
 
 void mem_touch_keep(uint64_t a, uint64_t n) { touch_range(a, n, 1); }
 
-// mem_touch_keep's work. must 0 is for cl_thread, which holds `lock` (so heap_size cannot change under it) and may
-// fail: it returns 0 at the first commit that fails, with that chunk and the ones after it neither committed nor
-// marked in the commit map.
+// mem_touch_keep's work. must 0 is for cl_thread, which holds `lock` shared (so SetHeapSize cannot change heap_size
+// under it, while QueryMemory and other shared readers stay unblocked) and may fail: it returns 0 at the first commit
+// that fails, with that chunk and the ones after it neither committed nor marked in the commit map.
 static int touch_range(uint64_t a, uint64_t n, int must) {
     if (!n || !heap_lazy()) return 1;
     uint64_t lo = L.heap.base, hi = lo + __atomic_load_n(&heap_size, __ATOMIC_RELAXED);
@@ -1029,11 +1121,13 @@ static int touch_range(uint64_t a, uint64_t n, int must) {
 }
 
 // ---- lazy-heap commits in the background (mem_commit_later)
-// A staged pool (vk_memory.c, TOTK_MIRROR_STAGED) is never imported, so the pages of it the CPU never touched stay
-// reserved, where an imported pool's import commits them all (mem_touch). freeze_locked never freezes a 2 MiB region
-// with a lazy-heap hole (fault_veh may commit it at any moment), so the regions over such a pool are write-watch queried
-// every frame: with TOTK_MIRROR_STAGED=all on the Hilltop Layer of Surf Hills (3.2.0) about 300 MiB were frozen instead
-// of about 730, and the queries covered 630 MiB a frame instead of 220. This thread commits those holes, as the import
+// A staged pool (vk_memory.c, DKB_MIRROR_STAGED) is never imported, so the pages of it the CPU never touched stay
+// reserved, where an imported pool's import commits them all (mem_touch). With DKB_FRZ_LAZY=0, freeze_locked never
+// freezes a 2 MiB region with a lazy-heap hole (fault_veh may commit it at any moment), so the regions over such a pool
+// are write-watch queried every frame: with DKB_MIRROR_STAGED=all on the Hilltop Layer of Surf Hills (3.2.0) about
+// 300 MiB were frozen instead of about 730, and the queries covered 630 MiB a frame instead of 220. With DKB_FRZ_LAZY=1
+// (default), freeze_locked freezes such regions as FRZ_HOLES, and committing their untouched holes in the background
+// still lets them graduate to FRZ_WHOLE (single-call thaw). This thread commits those holes, as the import
 // would have, CL_DELAY_MS after the pool's first use and CL_SLICE bytes at a time, so the frame that first uses the
 // pools (the point of the staged mirror is that its first use costs no import) and the replay's queries meanwhile wait
 // at most for one slice's frz_lock (touch_query). A commit leaves the page's bytes zero, as the fault handler's would,
@@ -1041,13 +1135,14 @@ static int touch_range(uint64_t a, uint64_t n, int must) {
 // the working set until something touches them. The queue keeps the ranges in the order they came, so every due range
 // is at its head; one that finds the queue full is left for the fault handler, as without this.
 // The commit comes long after the request, so the heap may have shrunk in between (mem_set_heap_size decommits the
-// range it gives back and takes it out of the commit map). Each slice is therefore committed under `lock`, the lock
-// that SetHeapSize holds from its check to the new heap_size: touch_range clamps to the heap_size it reads under it, so
-// a slice either ends before the shrink (which then decommits it) or sees the smaller heap and commits nothing beyond
-// it. Without that, a commit could land in the range after the decommit and be marked in the commit map, and a later
-// mem_touch would skip pages the next shrink-and-grow left reserved. The order is `lock`, then frz_lock (touch_query),
-// as in mem_set_heap_size; CL.lock is never held with either. A commit that fails (the commit limit) ends the range:
-// nothing needs these pages committed, and the fault handler or a mem_touch commits them when something does.
+// range it gives back and takes it out of the commit map). Each slice is therefore committed under `lock` shared, the
+// lock that SetHeapSize holds exclusively from its check to the new heap_size: touch_range clamps to the heap_size it
+// reads under it, so a slice either ends before the shrink (which then decommits it) or sees the smaller heap and
+// commits nothing beyond it. Without that, a commit could land in the range after the decommit and be marked in the
+// commit map, and a later mem_touch would skip pages the next shrink-and-grow left reserved. The order is `lock`
+// (shared), then frz_lock (touch_query), as in mem_set_heap_size; CL.lock is never held with either. A commit that
+// fails (the commit limit) ends the range: nothing needs these pages committed, and the fault handler or a mem_touch
+// commits them when something does.
 #define CL_DELAY_MS 2000u
 #define CL_SLICE (2ull << 20)
 #define CL_MAX 4096   // a layer's first frame makes a few hundred staged mirrors, a reload up to about 1,400
@@ -1079,12 +1174,12 @@ static void cl_thread(void *arg) {
         plat_mutex_unlock(&CL.lock);
         uint64_t t0 = plat_now_ns();
         for (uint64_t x = a; x < a + n; x += CL_SLICE) {
-            plat_mutex_lock(&lock);
+            plat_mutex_lock_shared(&lock);
             int ok = touch_range(x, a + n - x < CL_SLICE ? a + n - x : CL_SLICE, 0);
-            plat_mutex_unlock(&lock);
-            // `lock` is not fair, and this loop would take it again at once: a guest thread waiting for it in SetHeapSize,
-            // MapMemory or QueryMemory could be passed over for a whole range (about 225 slices for the terrain pool).
-            // Giving up the time slice lets a waiter in after one slice.
+            plat_mutex_unlock_shared(&lock);
+            // `lock` is not fair, and this loop would take it again at once: a guest thread waiting exclusively for it
+            // in SetHeapSize or MapMemory could be passed over for a whole range (about 225 slices for the terrain
+            // pool). Giving up the time slice lets an exclusive waiter in after one slice.
             plat_yield();
             if (!ok) {
                 if (plat_inc64(&cl_failed) <= 4)
@@ -1129,6 +1224,24 @@ void mem_commit_later_stats(uint64_t out[4]) {
     out[2] = (uint64_t)plat_xchg64(&cl_ns, 0), out[3] = (uint64_t)plat_xchg64(&cl_dropped, 0);
 }
 
+#ifdef _WIN32
+static void heap_lazy_chunk_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *e = cfg_get("DKB_LAZY_CHUNK_KB");
+    if (!e || !*e) return;
+    uint64_t kb = strtoull(e, NULL, 0);
+    if (!kb) return;
+    if (kb < 64) kb = 64;
+    if (kb > 4096) kb = 4096;
+    uint64_t p = 64;
+    while ((p << 1) <= kb) p <<= 1;
+    plat_mem_lazy_chunk(p << 10);
+    if (p != 64) rt_log("mem: lazy heap fault commit chunk %llu KiB (DKB_LAZY_CHUNK_KB)", (unsigned long long)p);
+}
+#endif
+
 uint32_t mem_set_heap_size(uint64_t size, uint64_t *addr) {
     int op = plat_op_begin(PLAT_OP_HEAP_SIZE, L.heap.base, size);
     plat_mutex_lock(&lock);
@@ -1137,17 +1250,18 @@ uint32_t mem_set_heap_size(uint64_t size, uint64_t *addr) {
         plat_op_end(op, 0);
         return R_INVALID_STATE;
     }
-    // TOTK_TRACE=perf: each change after the first, the first 64 (a shrink decommits, and thaws the frozen regions it
+    // DKB_TRACE=perf: each change after the first, the first 64 (a shrink decommits, and thaws the frozen regions it
     // covers)
     static int changes;
     if ((rt_trace & RT_TRACE_PERF) && heap_size && size != heap_size && ++changes <= 64)
         rt_log("mem: SetHeapSize %#llx -> %#llx (%s %llu MiB)", (unsigned long long)heap_size, (unsigned long long)size,
                size < heap_size ? "shrinks by" : "grows by",
                (unsigned long long)((size < heap_size ? heap_size - size : size - heap_size) >> 20));
-    // TOTK_HEAP_LAZY: growing leaves the new range reserved; platform/win32.c fault_veh commits it on first touch and
+    // DKB_HEAP_LAZY: growing leaves the new range reserved; platform/win32.c fault_veh commits it on first touch and
     // mem_touch before a kernel or driver access. Shrinking decommits (a no-op on pages never committed).
     if (size > heap_size && !heap_lazy()) commit(L.heap.base + heap_size, size - heap_size, "heap");
 #ifdef _WIN32
+    if (heap_lazy()) heap_lazy_chunk_init();
     // On a shrink the handler's range drops first, so no fault recommits what decommit gives back.
     if (heap_lazy() && size < heap_size) plat_mem_lazy(L.heap.base, size);
 #endif
@@ -1472,7 +1586,7 @@ uint32_t mem_query(uint64_t a, RtMemoryInfo *out) {
 // in both cases outside a moved stack's source; 0 inside the heap
 // block or the alias region otherwise; -1 anywhere else (modules, the stack region, the kernel region, host memory),
 // for the caller to ask the platform. No system call: on Windows plat_mem_readable's VirtualQuery reports the whole
-// run of like pages around a, so a pointer in a long read-write stretch of a committed heap (TOTK_HEAP_LAZY=0: all
+// run of like pages around a, so a pointer in a long read-write stretch of a committed heap (DKB_HEAP_LAZY=0: all
 // 9.8 GiB of it) cost milliseconds, and a GetWriteWatch over the same reservation waited for it (#317).
 int mem_guest_readable(uint64_t a, uint64_t n) {
     if (!n) n = 1;

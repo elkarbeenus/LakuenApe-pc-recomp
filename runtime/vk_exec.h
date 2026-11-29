@@ -59,6 +59,7 @@ typedef struct VkExec {
     VkExecTarget color[8], depth;        // resolved targets
     uint32_t pass_w, pass_h, pass_layers;            // render area and layer count of the open (or next) pass
     int pass_noatt;                                   // the pass has no attachment: its size follows the draws (vk_exec_noatt_dims)
+    int skip_shadow;                                  // the pass is left out this frame (DKB_SHADOW_RATE, DKB_CUBEMAP_RATE; resolve_rt)
     VkFormat pass_color[8], pass_depth, pass_stencil; // attachment formats of the pass (VkPipelineRenderingCreateInfo);
                                                       // VK_FORMAT_UNDEFINED: none
     uint32_t pass_ncolor, pass_samples;               // colorAttachmentCount and rasterization samples of the pass
@@ -94,6 +95,9 @@ typedef struct VkExec {
     int render_disabled;                 // OP_RENDER_ENABLE false or a failed OP_RENDER_COND: clears and draws skip
     p_render_cond render_cond;           // last OP_RENDER_COND
     int has_render_cond;
+    // High-water marks (one past the highest slot bound since state_reset) for graphics stages 0..2, viewports and
+    // vertex buffers, so parallel slice snapshots copy only the populated prefix (vk_exec.c par_snap_take).
+    uint8_t ubo_hi[3], ssbo_hi[3], tex_hi[3], samp_hi[3], img_hi[3], vp_hi, vbuf_hi;
 
     // ---- internal to vk_exec.c
     void *views;                         // image views created for this command buffer (freed at its fence)
@@ -115,7 +119,7 @@ typedef struct VkExec {
                                          // or the last in-pass barrier
     const void *fb_fs;                   // feedback_scan's memo: fragment shader, texture bind serial, pass serial
     uint32_t fb_serial, fb_pass, fb_sampled;
-    uint32_t tex_serial, pass_serial;    // bumped by every texture or image bind and pass begin
+    uint32_t tex_serial, fs_tex_serial, pipe_serial, pass_serial;    // bumped by texture/image, FS texture, pipe state, and pass begin
     // The draw context of the thread recording into this VkExec (vk_exec_draw.c DrawCtx): the replay thread's for X,
     // helper k's for its part's copy. Last, so the part copies and compares of vk_exec.c (par_join, par_same) skip it.
     struct DrawCtx *draw;
@@ -133,10 +137,12 @@ int vk_exec_reset_indirect(VkExec *ex, uint64_t list_addr, uint32_t descriptor_b
 void vk_exec_pass_begin(VkExec *ex);
 // Ends the open pass (no-op without one) and marks its targets GPU-written. Call before copies and dispatches.
 void vk_exec_pass_end(VkExec *ex);
+// Resolves ex->rt to color[] and depth when not yet resolved for the current pass (smaa_bypass_draw reads color[0]).
+void vk_exec_resolve_targets(VkExec *ex);
 // Full memory barrier (all commands, all memory); ends the open pass first. Copies and dispatches order themselves with
 // it. Skipped when nothing was recorded since the last one.
 void vk_exec_barrier(VkExec *ex);
-// vk_texture.c (TOTK_TEX_ALIAS): commands that must run at the replay's current position. vk_exec_inline_begin returns
+// vk_texture.c (DKB_TEX_ALIAS): commands that must run at the replay's current position. vk_exec_inline_begin returns
 // the command buffer being recorded after a full barrier (an open pass is ended; *reopen says so), or VK_NULL_HANDLE
 // when this thread is not recording a replay. vk_exec_inline_end begins the pass again when it was open.
 // vk_exec_inline_buffer: a device buffer for transfers, destroyed when the submission completes.
@@ -157,7 +163,7 @@ void vk_exec_par_hazard(void);
 // that it was compute work.
 void vk_exec_barrier_cs(VkExec *ex);
 void vk_exec_note_dispatch(VkExec *ex);
-// The barrier before a direct dispatch: vk_exec_barrier_cs, or with TOTK_CS_BARRIER=game none at all when only compute
+// The barrier before a direct dispatch: vk_exec_barrier_cs, or with DKB_CS_BARRIER=game none at all when only compute
 // work came since the last barrier and the game asked for none since the last dispatch (1 returned). Counts both kinds
 // for the perf trace.
 int vk_exec_dispatch_barrier(VkExec *ex);
@@ -193,22 +199,30 @@ int vk_exec_targets_recent(VkExec *ex, int any);
 void vk_exec_targets_describe(VkExec *ex, char *buf, size_t cap);
 
 // upscaler = dlss (vk_dlss.c), from vk_exec_draw.c. vk_dlss_scene_draw: a draw about to be recorded with a depth
-// target; it notes the scene's depth and camera for the frame's evaluation. vk_dlss_jitter: sets j (pixels) to the
-// viewport offset of draws into depth when it is the scene depth DLSS last ran on; j stays as it is otherwise.
-// vk_dlss_image_gone: image is being destroyed (vk_exec_image_gone). On a helper thread (vk_spec.h) the first two
-// note into a slot of that helper's part: vk_dlss_part_begin empties helper k's when the replay thread launches its
-// part, and vk_dlss_part_taken makes its notes the frame's when the part is taken (vk_exec.c par_launch, par_join).
-void vk_dlss_scene_draw(const VkExec *ex);
+// target; it notes the scene's depth and camera for the frame's evaluation and returns 1 once the pass is settled
+// (captured or ineligible for any draw of the pass), or 0 when a later draw in the pass may still bind the camera.
+// vk_dlss_jitter: sets j (pixels) to the viewport offset of draws into depth when it is the scene depth DLSS last ran
+// on; j stays as it is otherwise. vk_dlss_image_gone: image is being destroyed (vk_exec_image_gone). On a helper thread
+// (vk_spec.h) the first two note into a slot of that helper's part: vk_dlss_part_begin empties helper k's when the
+// replay thread launches its part, and vk_dlss_part_taken makes its notes the frame's when the part is taken
+// (vk_exec.c par_launch, par_join).
+int vk_dlss_scene_draw(const VkExec *ex);
 void vk_dlss_jitter(VkImage depth, float j[2]);
+// The jitter of a sliced pass's draws: vk_dlss_jitter_take on the replay thread where the pass begins (vk_exec.c
+// par_start), vk_dlss_jitter_view on a thread recording one of its slices (par_record; NULL after), whose
+// vk_dlss_jitter calls then answer from it, so a slice recorded after the frame's evaluation keeps its pass's offset.
+typedef struct { VkImage depth; int on; float j[2]; } VkDlssJitterView;
+void vk_dlss_jitter_take(VkImage depth, VkDlssJitterView *v);
+void vk_dlss_jitter_view(const VkDlssJitterView *v);
 void vk_dlss_part_begin(int k);
 void vk_dlss_part_taken(int k);
 void vk_dlss_image_gone(VkImage image);
 
-// TOTK_TRACE=gfx: replay counters of the current frame, logged and reset at each present (vk_exec_frame_log). The
+// DKB_TRACE=gfx: replay counters of the current frame, logged and reset at each present (vk_exec_frame_log). The
 // struct is the back end's (gfx.h GfxExecFrame), since the flight recorder reads it through GfxBackend.exec_frame.
 typedef GfxExecFrame VkExecFrame;
 extern VkExecFrame vk_exec_frame;
-// TOTK_REPLAY_PAR=check: a digest per draw of what a translator bound and recorded for it, VK_EXEC_DIG_W words: the
+// DKB_REPLAY_PAR=check: a digest per draw of what a translator bound and recorded for it, VK_EXEC_DIG_W words: the
 // image views, their samplers, their layouts, the ranges of the uniform buffers, those buffers and their offsets where
 // both translators resolve to the same one, the bytes of the ones each translator filled itself, the ranges and the
 // buffers of the storage buffers, the pipeline with its layout and dynamic state, the vertex and index buffers, the
@@ -223,12 +237,12 @@ void vk_exec_frame_written(const tex_t *t);                    // vk_texture_gpu
 uint64_t vk_exec_recording_fence(void);                        // fence of the submission this thread records, else 0
 void vk_exec_frame_log(const tex_t *presented, uint64_t frame);
 // Running totals since the start: draws and dispatches the replay walked, and descriptor pools taken by command buffers
-// (spare or new) and created. Replay thread (TOTK_TRACE=perf, vk_sync.c).
+// (spare or new) and created. Replay thread (DKB_TRACE=perf, vk_sync.c).
 uint64_t vk_exec_draws_total(void);
 void vk_exec_pool_counts(uint64_t *created, uint64_t *taken);
 
-// TOTK_DUMP=<frame> (vk_dump.c): between presents frame-1 and frame, every pass's targets and every dispatch's storage
-// images are copied out and written as PNGs to TOTK_DUMP_DIR (default "dump"), with passes.txt (targets, pipelines,
+// DKB_DUMP=<frame> (vk_dump.c): between presents frame-1 and frame, every pass's targets and every dispatch's storage
+// images are copied out and written as PNGs to DKB_DUMP_DIR (default "dump"), with passes.txt (targets, pipelines,
 // textures, samplers) and images.txt (per image value statistics). The hooks run only when vk_dump_armed is set.
 extern int vk_dump_armed;
 void vk_dump_init(void);                 // reads the environment; vk_exec_record's first call
@@ -238,7 +252,7 @@ void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPip
 void vk_dump_copy(VkExec *ex, uint32_t op, const void *payload);   // before a copy or texture clear is replayed
 void vk_dump_present(uint64_t frame);    // vk_be_present: waits for the dump frame's copies and closes the logs
 
-// c0, the NVN driver constant bank of one stage (vk_exec_draw.c; TOTK_FIX_C0=0 binds zeros instead): bank is
+// c0, the NVN driver constant bank of one stage (vk_exec_draw.c; DKB_FIX_C0=0 binds zeros instead): bank is
 // VK_C0_BYTES, stage an NVN stage (0 vertex, 1 fragment, 5 compute), ssbo and ubo the 16 bound slots of that stage.
 #define VK_C0_BYTES GFX_C0_BYTES
 void vk_c0_fill(uint8_t bank[VK_C0_BYTES], int stage, const p_bind_buf ssbo[16], const p_bind_buf ubo[16],
@@ -255,10 +269,10 @@ void vk_exec_op_draw(VkExec *ex, uint32_t op, const void *payload);
 // ex.
 void vk_exec_lookahead(VkExec *ex);
 void vk_exec_draw_prefetch(VkExec *ex, uint32_t op, const void *payload);
-// TOTK_DRAW_MERGE (vk_exec_draw.c): ops[0..n) are the ops from an indexed draw on, in replay order. When they start a
+// DKB_DRAW_MERGE (vk_exec_draw.c): ops[0..n) are the ops from an indexed draw on, in replay order. When they start a
 // run of draws that differ only in uniform block c4, the run is replayed here, as one instanced draw when it can be,
 // and the return is the ops replayed (*draws: the draws among them); 0: the caller replays ops[0]. merge_on: the
-// knob is on for this draw (TOTK_DRAW_MERGE=ab alternates it), so that callers gather the ops only then.
+// knob is on for this draw (DKB_DRAW_MERGE=ab alternates it), so that callers gather the ops only then.
 int vk_exec_draw_merge(VkExec *ex, const op_hdr *const *ops, int n, int *draws);
 int vk_exec_draw_merge_on(void);
 // The aspect a sampled view of img reads (vk_exec_draw.c get_view): stencil for a view in STENCIL depth-stencil mode.
@@ -307,6 +321,10 @@ void vk_exec_draw_slices_begin(int threads, int snap);
 struct DrawCtx *vk_exec_draw_slice_ctx(int k);
 void vk_exec_draw_slice_view(struct DrawCtx *c, int snap);
 void vk_exec_draw_slices_end(int threads);
+// Inline bind collection (vk_exec.c par_bind_op): inline_ok is 0 when draw profiling counts bind ops in
+// vk_exec_op_draw; binds_dirty bumps ex's draw context bind_gen and ssbo_serial once when a sliced collection ends.
+int vk_exec_draw_inline_ok(const VkExec *ex);
+void vk_exec_draw_binds_dirty(VkExec *ex);
 // Depth twins of a sliced pass (vk_exec_draw.c twin_prepare): a slice cannot end its pass to copy one. _copy, in
 // vk_exec.c par_start before the pass begins, copies the twins of the n texture ids ids of ex's texture pool that the
 // target set's slices needed before (the attachments of ex's targets excepted) and returns how many it copied; bit i of

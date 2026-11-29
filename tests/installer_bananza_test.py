@@ -90,8 +90,9 @@ for size in a[a.index('--presets')+1:]:
 import hashlib, pathlib, sys
 a=sys.argv; out=pathlib.Path(a[a.index('--out')+1])
 assert out.is_relative_to(pathlib.Path(a[a.index('--installer-workspace')+1])/'build')
-assert a[a.index('--layout')+1] in ('xbox','nintendo','senw','eswn')
-out.mkdir(parents=True); raw=('synthetic '+a[a.index('--layout')+1]).encode(); (out/'resource.bin').write_bytes(raw)
+opt=next(opt for opt in ('--xbox-keys', '--keys', '--layout') if opt in a)
+assert a[a.index(opt)+1] in ('xbox','nintendo','senw','eswn','ABXY','ABYX','BAXY','BAYX')
+out.mkdir(parents=True); raw=('synthetic '+a[a.index(opt)+1]).encode(); (out/'resource.bin').write_bytes(raw)
 (out/'manifest.tsv').write_text('resource.bin\\t%d\\t%s\\t%s\\n' % (len(raw), hashlib.sha256(raw).hexdigest(), '0'*64))
 ''')
         (self.root / 'tools/romfs_index.py').write_text('# synthetic fixture')
@@ -119,7 +120,7 @@ assert '--full-build' in a and pathlib.Path(a[a.index('--expected')+1]).name=='e
 ''')
         for name in ('clang' + b.EXE, 'ninja' + b.EXE):
             (self.root / ('llvm/bin' if name.startswith('clang') else 'bin') / name).write_bytes(b'synthetic tool')
-        translator = self.root / 'bin' / ('totk_xlate' + b.EXE)
+        translator = self.root / 'bin' / ('dkb_xlate' + b.EXE)
         translator.write_bytes(b'synthetic translator')
         translator.with_suffix('.id').write_text('synthetic-translator-id\n')
         dlls = []
@@ -258,6 +259,360 @@ assert '--full-build' in a and pathlib.Path(a[a.index('--expected')+1]).name=='e
         self.assertEqual((target / 'keep.txt').read_text(), 'untouched')
         self.assertFalse(self.dest.exists())
 
+    def appimage_install(self):
+        """A run as the AppImage runs it: APPIMAGE set, no --temp, and a layout without a temp folder."""
+        self.options.temp = None
+        self.layout = self.layout.__class__(**{**self.layout.__dict__, 'temp': None})
+        return patch.dict(os.environ, {'APPIMAGE': '/tmp/DKB-Setup.AppImage'})
+
+    def test_a_missing_temp_folder_is_replaced_by_the_work_folder(self):
+        # RecompLauncher on Windows started the setup with TMP and TEMP naming no folder, and clang failed (#547)
+        names = ('TMP', 'TEMP') if os.name == 'nt' else ('TMPDIR',)
+        gone = str(self.dest.parent / 'no-such-folder')
+        with patch.dict(os.environ, dict.fromkeys(names, gone)):
+            b.fix_temp_env(self.dest)
+            for n in names:
+                self.assertEqual(os.environ[n], str(self.dest / 'tmp'))
+                self.assertTrue(os.path.isdir(os.environ[n]))
+            self.assertEqual(tempfile.gettempdir(), str(self.dest / 'tmp'))
+        tempfile.tempdir = None
+        with patch.dict(os.environ, dict.fromkeys(names, str(self.dest.parent))):   # a valid one is kept
+            b.fix_temp_env(self.dest / 'other')
+            self.assertEqual(os.environ[names[0]], str(self.dest.parent))
+
+    def test_appimage_work_folder_lives_in_the_install_folder(self):
+        with self.appimage_install():
+            code, events = self.run_install()
+            self.assertEqual(code, 0, events)
+            folder = b.work_folder(self.dest.resolve(), None, None)
+            self.assertEqual(folder.parent, self.dest.resolve() / '.dkb-setup')
+            self.assertTrue((folder / b.OWNER).is_file())
+            self.assertFalse((self.dest.parent / '.dkb-setup').exists())
+            self.calls.clear()
+            self.assertEqual(self.run_install()[0], 0)   # a resume does not trip over its own work folder
+            self.assertEqual(self.calls, [])
+            freed = b.clean(self.dest)[1]
+            self.assertGreater(freed, 0)
+            self.assertFalse(folder.exists())
+            self.assertTrue((self.dest / 'dkb-install.json').is_file())
+            self.assertEqual(self.run_install()[0], 0)
+            removed, _ = b.uninstall(self.dest, keep_saves=False)
+            self.assertIn(str(folder), removed)
+            self.assertFalse(self.dest.exists())
+
+    def test_appimage_still_refuses_a_temp_inside_the_install_folder(self):
+        with self.appimage_install():
+            self.options.temp = self.dest / 'work'
+            self.assertEqual(self.run_install()[0], 1)
+            self.assertFalse(self.dest.exists())
+
+    def test_posix_appimage_with_prebuilt_translator_allows_brackets_in_install_folder(self):
+        with patch.object(b, 'POSIX', True), self.appimage_install():
+            code, events = self.run_install()
+            self.assertEqual(code, 0, events)
+            folder = b.work_folder(self.dest.resolve(), None, None)
+            self.assertEqual(folder.parent, self.dest.resolve() / '.dkb-setup')
+            self.assertTrue((folder / b.OWNER).is_file())
+            self.assertTrue((self.dest / ('dkb' + b.EXE)).is_file())
+
+    def test_posix_source_translator_build_rejects_unsafe_temp_parent_before_writes(self):
+        missing_xlate = self.root / 'bin' / 'missing-xlate'
+        missing_dotnet = self.root / 'toolchain' / 'dotnet' / 'missing-dotnet'
+        self.options.translator = None
+        self.options.dotnet = missing_dotnet
+        self.layout = b.replace(self.layout, xlate=missing_xlate)
+
+        with self.subTest(case='appimage-brackets-in-dest'):
+            with patch.object(b, 'POSIX', True), patch.object(b.shutil, 'which', return_value=None), \
+                    self.appimage_install():
+                code, events = self.run_install()
+            self.assertEqual(code, 1, events)
+            error = next(e for e in events if e['type'] == 'error')
+            self.assertEqual(error['id'], 'dkb.temp_unsafe_path')
+            self.assertEqual(error['params']['path'], str(self.dest.resolve() / '.dkb-setup'))
+            self.assertFalse(self.dest.exists())
+            self.assertEqual(self.calls, [])
+
+        with self.subTest(case='explicit-temp-with-parens'):
+            unsafe_temp = Path(self.work.name) / 'work (2)'
+            self.options.temp = unsafe_temp
+            with patch.object(b, 'POSIX', True), patch.object(b.shutil, 'which', return_value=None):
+                code, events = self.run_install()
+            self.assertEqual(code, 1, events)
+            error = next(e for e in events if e['type'] == 'error')
+            self.assertEqual(error['id'], 'dkb.temp_unsafe_path')
+            self.assertEqual(error['params']['path'], str(unsafe_temp.resolve()))
+            self.assertFalse(self.dest.exists())
+            self.assertFalse(unsafe_temp.exists())
+            self.assertEqual(self.calls, [])
+
+        with self.subTest(case='safe-temp-reaches-dotnet-check'):
+            self.options.temp = self.temp
+            with patch.object(b, 'POSIX', True), patch.object(b.shutil, 'which', return_value=None):
+                code, events = self.run_install()
+            self.assertEqual(code, 1, events)
+            error = next(e for e in events if e['type'] == 'error')
+            self.assertEqual(error['id'], 'dkb.dotnet_missing')
+            self.assertFalse(self.dest.exists())
+            self.assertFalse(self.temp.exists())
+
+    def test_build_game_cmd_arg_quotes_posix_shell_metacharacters_and_escapes_ninja_dollars(self):
+        import shlex
+        sys.path.insert(0, str(ROOT / 'tools'))
+        try:
+            import build_game
+        finally:
+            sys.path.pop(0)
+
+        with patch.object(build_game, 'WIN', False):
+            self.assertEqual(build_game.cmd_arg('plain/path_1-a.c'), 'plain/path_1-a.c')
+            samples = [
+                '/tmp/installed [game]/.dkb-setup/dkb-x/build',
+                '/tmp/DKB (2)/build',
+                '/tmp/cost $100 [a]/build',
+                "/tmp/don't $(rm) [x]/build",
+            ]
+            for raw in samples:
+                quoted = build_game.cmd_arg(raw)
+                # Every literal '$' must be doubled for Ninja before /bin/sh sees the command.
+                self.assertEqual(quoted.count('$$'), raw.count('$'), raw)
+                self.assertNotIn('$', quoted.replace('$$', ''), raw)
+                # After Ninja unescapes '$$' -> '$', POSIX /bin/sh must recover the exact token.
+                self.assertEqual(shlex.split(quoted.replace('$$', '$')), [raw], raw)
+
+            rt = Path(self.work.name) / 'rt [v1]'
+            gen = Path(self.work.name) / 'installed [game]' / 'gen'
+            out = Path(self.work.name) / 'cost $100 (2)' / 'build'
+            for folder in (rt, gen, out):
+                folder.mkdir(parents=True)
+            with patch.object(build_game, 'RUNTIME', rt), patch.object(build_game, 'DARWIN', False), \
+                    patch.object(build_game, 'DEPS', None), patch.object(build_game, 'vma_include', return_value=rt):
+                text = build_game.ninja_file(gen, out, {}, 2)[0]
+            vars_by_name = dict(line.split(' = ', 1) for line in text.splitlines() if ' = ' in line)
+            gen_tokens = shlex.split(vars_by_name['genflags'].replace('$$', '$'))
+            rt_tokens = shlex.split(vars_by_name['rtflags'].replace('$$', '$'))
+            ld_tokens = shlex.split(vars_by_name['ldflags'].replace('$$', '$'))
+            self.assertIn(build_game.flag_path(rt), gen_tokens)
+            self.assertIn(build_game.flag_path(gen), gen_tokens)
+            self.assertIn(build_game.flag_path(out), rt_tokens)
+            self.assertIn(f'-Map={build_game.flag_path(out / "dkb.map")}', ld_tokens)
+
+        with patch.object(build_game, 'WIN', True):
+            self.assertEqual(build_game.cmd_arg('plain/path'), 'plain/path')
+            self.assertEqual(build_game.cmd_arg('C:/Program Files/dkb'), '"C:/Program Files/dkb"')
+            self.assertEqual(build_game.cmd_arg('C:/a$b/c d'), '"C:/a$$b/c d"')
+            self.assertEqual(build_game.cmd_arg('C:/a$b/cd'), 'C:/a$$b/cd')
+
+    def test_outside_the_appimage_the_work_folder_stays_beside_the_install_folder(self):
+        with patch.dict(os.environ):
+            os.environ.pop('APPIMAGE', None)
+            self.assertEqual(b.work_folder(self.dest.resolve(), None, None).parent,
+                             self.dest.resolve().parent / '.dkb-setup')
+            self.layout = self.layout.__class__(**{**self.layout.__dict__, 'temp': None})
+            self.options.temp = self.dest / 'work'
+            self.assertEqual(self.run_install()[0], 1)
+
+    def test_setup_writes_only_to_the_install_and_work_folders(self):
+        # The same idea as the CI job's empty HOME (.github/workflows/installer-tests.yml), as a test: the home, config,
+        # cache and temp folders a tool could fall back on all point at one empty folder, which must stay empty (#402).
+        home = Path(self.work.name) / 'home'
+        home.mkdir()
+        names = ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+                 'TMP', 'TEMP', 'TMPDIR')
+        with patch.dict(os.environ, {n: str(home) for n in names}), patch.object(tempfile, 'tempdir', str(home)):
+            code, events = self.run_install()
+        self.assertEqual(code, 0, events)
+        self.assertEqual(list(home.iterdir()), [])
+
+    def test_clean_deletes_only_an_owned_work_folder(self):
+        code, events = self.run_install()
+        self.assertEqual(code, 0, events)
+        folder = b.work_folder(self.dest.resolve(), self.temp, None)
+        self.assertTrue(folder.is_dir())
+        expected = b.folder_size(folder)
+        before = tree(self.dest)
+        out = io.StringIO()
+        args = SimpleNamespace(dest=self.dest, temp=self.temp, root=self.root)
+        with patch.object(b.layouts, 'find', return_value=self.layout), contextlib.redirect_stdout(out):
+            self.assertEqual(b.clean_main(args), 0)
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-1])['bytes'], expected)
+        self.assertFalse(folder.exists())
+        self.assertEqual(tree(self.dest), before)
+        with patch.object(b.layouts, 'find', return_value=self.layout), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(b.clean_main(args), 1)   # nothing left to delete
+
+    def test_clean_refuses_a_missing_or_wrong_owner_file(self):
+        folder = b.work_folder(self.dest.resolve(), self.temp, None)
+        folder.mkdir(parents=True)
+        (folder / 'keep.txt').write_text('untouched')
+        with self.assertRaises(b.InstallError):
+            b.clean(self.dest, self.temp)
+        (folder / b.OWNER).write_text(json.dumps({'game': b.GAME, 'destination': 'elsewhere', 'temporary': str(folder)}))
+        with self.assertRaises(b.InstallError):
+            b.clean(self.dest, self.temp)
+        self.assertEqual((folder / 'keep.txt').read_text(), 'untouched')
+
+    def installed_with_saves(self):
+        code, events = self.run_install()
+        self.assertEqual(code, 0, events)
+        (self.dest / 'profile').mkdir()
+        (self.dest / 'profile' / 'save.bin').write_text('save')
+        (self.dest / 'dkb.ini').write_text('[x]')
+        (self.dest / 'mods').mkdir()
+        return b.work_folder(self.dest.resolve(), self.temp, None)
+
+    def test_uninstall_keeps_saves_by_default(self):
+        folder = self.installed_with_saves()
+        removed, freed = b.uninstall(self.dest, self.temp)
+        self.assertGreater(freed, 0)
+        self.assertIn(str(folder), removed)
+        self.assertFalse(folder.exists())
+        self.assertEqual({p.name for p in self.dest.iterdir()}, {b.SAVES_OWNER, 'dkb.ini', 'mods', 'profile'})
+        self.assertEqual((self.dest / 'profile' / 'save.bin').read_text(), 'save')
+
+    def test_reinstall_after_keeping_saves_preserves_files_and_can_resume(self):
+        self.installed_with_saves()
+        (self.dest / 'mods').rmdir()
+        mods = self.dest / 'Mods'
+        mods.mkdir()
+        mod = mods / 'personal.txt'
+        mod.write_text('mod')
+        setting = self.dest / 'dkb.ini'
+        setting.write_text('music_volume = 37\n')
+        b.uninstall(self.dest, self.temp)
+
+        with patch.object(b.shutil, 'disk_usage', return_value=SimpleNamespace(free=0)):
+            self.assertEqual(self.run_install()[0], 1)
+        self.assertTrue((self.dest / b.SAVES_OWNER).is_file())
+        self.assertFalse((self.dest / b.STATE).exists())
+        self.assertFalse((self.dest / b.DEST_OWNER).exists())
+        with self.assertRaises(b.InstallError) as error:
+            b.uninstall(self.dest, self.temp, keep_saves=False)
+        self.assertEqual(error.exception.id, 'dkb.uninstall_unowned')
+
+        (self.dest / (b.STATE + '.tmp')).write_text('interrupted checkpoint')
+        code, events = self.run_install()
+        self.assertEqual(code, 0, events)
+        self.assertTrue((self.dest / b.STATE).is_file())
+        self.assertTrue((self.dest / b.DEST_OWNER).is_file())
+        self.assertFalse((self.dest / b.SAVES_OWNER).exists())
+        self.assertEqual((self.dest / 'profile' / 'save.bin').read_text(), 'save')
+        self.assertEqual(mod.read_text(), 'mod')
+        self.assertIn('music_volume = 37', setting.read_text())
+
+        b.uninstall(self.dest, self.temp, keep_saves=False)
+        self.assertFalse(self.dest.exists())
+
+    def test_reinstall_resumes_after_first_checkpoint_before_owner_transition(self):
+        self.installed_with_saves()
+        b.uninstall(self.dest, self.temp)
+        save = b.statefile.save
+        pending_owner = self.dest / (b.DEST_OWNER + '.tmp')
+
+        def interrupt(dest, state, name):
+            if name == b.DEST_OWNER:
+                pending_owner.write_text('partial owner')
+                raise KeyboardInterrupt
+            save(dest, state, name)
+
+        with patch.object(b.statefile, 'save', side_effect=interrupt):
+            self.assertEqual(self.run_install()[0], 3)
+        self.assertTrue((self.dest / b.STATE).is_file())
+        self.assertTrue((self.dest / b.SAVES_OWNER).is_file())
+        self.assertTrue(pending_owner.is_file())
+
+        code, events = self.run_install()
+        self.assertEqual(code, 0, events)
+        self.assertTrue((self.dest / b.DEST_OWNER).is_file())
+        self.assertFalse((self.dest / b.SAVES_OWNER).exists())
+        self.assertFalse(pending_owner.exists())
+        self.assertEqual((self.dest / 'profile' / 'save.bin').read_text(), 'save')
+
+    def test_reinstall_refuses_unrelated_content_and_unrecognized_markers(self):
+        self.installed_with_saves()
+        b.uninstall(self.dest, self.temp)
+        unrelated = self.dest / 'unrelated.txt'
+        unrelated.write_text('keep this')
+        code, events = self.run_install()
+        self.assertEqual(code, 1, events)
+        self.assertIn('dkb.dest_unrelated', [e.get('id') for e in events])
+        self.assertEqual(unrelated.read_text(), 'keep this')
+        unrelated.unlink()
+
+        marker = self.dest / b.SAVES_OWNER
+        original = marker.read_bytes()
+        marker.unlink()
+        for name, contents in (('', b''), (b.SAVES_OWNER, b'[]'), (b.SAVES_OWNER.upper(), original)):
+            with self.subTest(marker=name, contents=contents):
+                if name:
+                    (self.dest / name).write_bytes(contents)
+                code, events = self.run_install()
+                self.assertEqual(code, 1, events)
+                self.assertIn('dkb.dest_unrelated', [e.get('id') for e in events])
+                self.assertEqual((self.dest / 'profile' / 'save.bin').read_text(), 'save')
+                if name:
+                    (self.dest / name).unlink()
+
+    def test_reinstall_requires_the_recorded_game_version(self):
+        self.installed_with_saves()
+        b.uninstall(self.dest, self.temp)
+        self.update_fixture()
+        code, events = self.run_install()
+        self.assertEqual(code, 1, events)
+        self.assertIn('dkb.dest_unrelated', [e.get('id') for e in events])
+        self.assertFalse((self.dest / b.STATE).exists())
+        self.assertEqual((self.dest / 'profile' / 'save.bin').read_text(), 'save')
+
+    def test_uninstall_without_player_files_leaves_no_marker(self):
+        with patch.object(b.shutil, 'disk_usage', return_value=SimpleNamespace(free=0)):
+            self.assertEqual(self.run_install()[0], 1)
+        b.uninstall(self.dest, self.temp)
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+    def test_uninstall_keeps_ownership_until_install_files_are_removed(self):
+        self.installed_with_saves()
+        rmtree = shutil.rmtree
+
+        def refuse_exefs(path):
+            if path == self.dest.resolve() / 'exefs':
+                raise PermissionError('ExeFS in use')
+            return rmtree(path)
+
+        with patch.object(b.shutil, 'rmtree', side_effect=refuse_exefs), self.assertRaises(PermissionError):
+            b.uninstall(self.dest, self.temp)
+        self.assertTrue((self.dest / b.STATE).is_file())
+        self.assertTrue((self.dest / b.DEST_OWNER).is_file())
+        b.uninstall(self.dest, self.temp)
+        self.assertEqual({p.name for p in self.dest.iterdir()}, {b.SAVES_OWNER, 'dkb.ini', 'mods', 'profile'})
+
+    def test_uninstall_can_delete_saves_too(self):
+        folder = self.installed_with_saves()
+        (self.dest / '.dkb-setup.lock').unlink(missing_ok=True)   # uninstall's own lock file must go too
+        b.uninstall(self.dest, self.temp, keep_saves=False)
+        self.assertFalse(folder.exists())
+        self.assertFalse(self.dest.exists())
+
+    def test_uninstall_refuses_a_folder_that_is_not_ours(self):
+        self.dest.mkdir()
+        (self.dest / 'mine.txt').write_text('mine')
+        with self.assertRaises(b.InstallError):
+            b.uninstall(self.dest, self.temp, keep_saves=False)
+        self.assertEqual((self.dest / 'mine.txt').read_text(), 'mine')
+
+    def test_uninstall_refuses_a_link_and_deletes_nothing(self):
+        if not symlinks_allowed():
+            self.skipTest('symlinks are not allowed here')
+        folder = self.installed_with_saves()
+        outside = Path(self.work.name) / 'outside'
+        outside.mkdir()
+        (outside / 'keep.txt').write_text('keep')
+        (self.dest / 'shader-cache-link').symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(b.InstallError):
+            b.uninstall(self.dest, self.temp)
+        self.assertTrue(folder.is_dir())
+        self.assertTrue((self.dest / 'dkb-install.json').is_file())
+        self.assertEqual((outside / 'keep.txt').read_text(), 'keep')
+
     def test_fsr4_only_after_accept(self):
         # Without --fsr4 nothing is fetched; accept fetches into the install folder and records the release, which a
         # later setup keeps without asking again; a failed fetch warns and is tried again; off stops it.
@@ -298,12 +653,53 @@ assert '--full-build' in a and pathlib.Path(a[a.index('--expected')+1]).name=='e
             self.assertIn('warn.dkb_fsr4_failed', [e.get('id') for e in events if e['type'] == 'warning'])
             self.assertFalse(b.statefile.load(self.dest, b.STATE)['steps']['dkb_fsr4']['files'])
 
+    def test_dlss_only_after_accept(self):
+        # Without --dlss nothing is fetched; accept fetches into the install folder and records the release, which a
+        # later setup keeps without asking again; a failed fetch warns and is tried again; off stops it.
+        fetched = []
+        def fetch(folder, progress=None, repo=None):
+            fetched.append(Path(folder))
+            for _, name, _, _ in (b.dlss.LICENSE, *b.dlss.FILES):
+                (Path(folder) / name).write_bytes(b'x')
+        sizes = [(path, name, 1, sha) for path, name, _, sha in (b.dlss.LICENSE, *b.dlss.FILES)]
+        platform = patch.object(b, 'fsr4_platform', return_value=True)   # the step acts on Windows only
+        platform.start()
+        self.addCleanup(platform.stop)
+        with patch.object(b.dlss, 'fetch', side_effect=fetch), patch.object(b.dlss, 'LICENSE', sizes[0]), \
+                patch.object(b.dlss, 'FILES', tuple(sizes[1:])):
+            self.assertEqual(self.run_install()[0], 0)
+            self.assertEqual(fetched, [])
+            self.assertNotIn('dlss', b.statefile.load(self.dest, b.STATE))
+            self.options.dlss = 'accept'
+            self.assertEqual(self.run_install()[0], 0)
+            self.assertEqual(fetched, [self.dest])
+            state = b.statefile.load(self.dest, b.STATE)
+            self.assertEqual(state['dlss'], b.dlss.TAG)
+            self.assertTrue(state['steps']['dkb_dlss']['files'])
+            self.options.dlss = None   # recorded: kept, nothing fetched again
+            self.assertEqual(self.run_install()[0], 0)
+            self.assertEqual(fetched, [self.dest])
+            (self.dest / b.dlss.FILES[0][1]).unlink()   # a file gone: fetched again
+            code, events = self.run_install()
+            self.assertEqual(code, 0, events)
+            self.assertEqual(len(fetched), 2)
+            self.options.dlss = 'off'
+            self.assertEqual(self.run_install()[0], 0)
+            self.assertNotIn('dlss', b.statefile.load(self.dest, b.STATE))
+            self.assertEqual(len(fetched), 2)
+        with patch.object(b.dlss, 'fetch', side_effect=b.dlss.FetchError('nvngx_dlss.dll', 'offline')):
+            self.options.dlss = 'accept'
+            code, events = self.run_install()
+            self.assertEqual(code, 0, events)
+            self.assertIn('warn.dkb_dlss_failed', [e.get('id') for e in events if e['type'] == 'warning'])
+            self.assertFalse(b.statefile.load(self.dest, b.STATE)['steps']['dkb_dlss']['files'])
+
     def test_fresh_portable_install_and_resume(self):
         code, events = self.run_install()
         self.assertEqual(code, 0, events)
         state = b.statefile.load(self.dest, b.STATE)
         self.assertEqual(state['game'], 'dkb100')
-        self.assertEqual(set(state['steps']), {'dkb_data','dkb_translator','lift','compile','dkb_shaders','dkb_wide','dkb_prompts','dkb_fsr4','dkb_verify'})
+        self.assertEqual(set(state['steps']), {'dkb_data','dkb_translator','lift','compile','dkb_shaders','dkb_wide','dkb_prompts','dkb_fsr4','dkb_dlss','dkb_verify'})
         self.assertEqual((self.dest/'exefs/main').read_bytes(), (self.exefs/'main').read_bytes())
         self.assertTrue((self.dest/('dkb'+b.EXE)).is_file())
         self.assertFalse((self.dest/'build.ninja').exists())
@@ -313,7 +709,7 @@ assert '--full-build' in a and pathlib.Path(a[a.index('--expected')+1]).name=='e
         self.assertEqual(code, 0, events)
         self.assertEqual(self.calls, [])
         self.assertEqual({e['step'] for e in events if e['type']=='step' and e['state']=='skipped'},
-                         {'dkb_data','dkb_translator','lift','compile','dkb_shaders','dkb_wide','dkb_prompts','dkb_fsr4','dkb_verify'})
+                         {'dkb_data','dkb_translator','lift','compile','dkb_shaders','dkb_wide','dkb_prompts','dkb_fsr4','dkb_dlss','dkb_verify'})
 
     def test_wide_presets_install_both_variants_and_repair_without_rebuild(self):
         self.assertEqual(self.run_install()[0], 0)
@@ -552,6 +948,73 @@ assert '--full-build' in a and pathlib.Path(a[a.index('--expected')+1]).name=='e
         self.assertEqual(code, 0, events)
         self.assertEqual(self.calls, [])
 
+    def test_moved_source_folders_fall_back_to_the_install_folders_copy(self):
+        self.assertEqual(self.run_install()[0], 0)
+        shutil.move(self.romfs, self.root / 'moved romfs')
+        shutil.move(self.exefs, self.root / 'moved exefs')
+        # An explicit folder that is missing is still an error.
+        self.options.exefs, self.options.romfs = self.exefs, self.romfs
+        code, events = self.run_install()
+        self.assertEqual(code, 1)
+        self.assertIn('dkb.need_folders', [e.get('id') for e in events if e['type'] == 'error'])
+        # Nothing given and the recorded folders gone: the copy in the install folder is verified where it is.
+        self.options.exefs = self.options.romfs = None
+        self.calls.clear()
+        code, events = self.run_install()
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(b.statefile.load(self.dest, b.STATE)['sources']['romfs'], str(self.romfs.resolve()))
+        # A forced Data step checks the packed image and fails on a changed one.
+        with (self.dest / 'romfs' / 'romfs.bin').open('r+b') as image:
+            image.write(b'\xff')
+        self.options.verify = True
+        code, events = self.run_install()
+        self.assertEqual(code, 1)
+
+    def test_moved_source_folders_reject_changed_installed_romfs_index(self):
+        self.assertEqual(self.run_install()[0], 0)
+        self.romfs.rename(self.root / 'moved romfs')
+        self.exefs.rename(self.root / 'moved exefs')
+        self.options.exefs = self.options.romfs = None
+        original = b.statefile.load(self.dest, b.STATE)['steps']['dkb_data']
+
+        # Change a file's name without touching the packed image or the index's recorded image checksum.
+        index = self.dest / 'romfs' / 'index.json'
+        original_index = index.read_bytes()
+        manifest = json.loads(original_index)
+        manifest['files'][0]['path'] = 'renamed-resource.bin'
+        index.write_text(json.dumps(manifest), encoding='utf-8')
+        self.calls.clear()
+        for verify in (False, True):
+            with self.subTest(verify=verify):
+                self.options.verify = verify
+                code, events = self.run_install()
+                self.assertEqual(code, 1, events)
+                error = next(e for e in events if e['type'] == 'error')
+                self.assertEqual(error['id'], 'dkb.input_changed')
+                self.assertEqual(error['params']['path'], str(index.resolve()))
+                self.assertEqual(b.statefile.load(self.dest, b.STATE)['steps']['dkb_data'], original)
+                self.assertEqual(self.calls, [])
+
+        index.write_bytes(original_index)
+        code, events = self.run_install()
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.calls, [])
+
+    def test_moved_source_folders_need_a_recorded_romfs_index_hash(self):
+        self.assertEqual(self.run_install()[0], 0)
+        self.romfs.rename(self.root / 'moved romfs')
+        self.options.exefs = self.options.romfs = None
+        state = b.statefile.load(self.dest, b.STATE)
+        state['steps']['dkb_data'].pop('index_sha256')
+        b.statefile.save(self.dest, state, b.STATE)
+
+        code, events = self.run_install()
+        self.assertEqual(code, 1, events)
+        error = next(e for e in events if e['type'] == 'error')
+        self.assertEqual(error['id'], 'dkb.input_changed')
+        self.assertEqual(error['params']['path'], str(self.dest.resolve() / 'romfs' / 'index.json'))
+
     def test_concurrent_setup_lock_and_release(self):
         self.temp.mkdir()
         first = b.lock_temp(self.temp)
@@ -705,7 +1168,7 @@ assert '--full-build' in a and pathlib.Path(a[a.index('--expected')+1]).name=='e
         (self.romfs/'other.bin').write_bytes(b'a changed source')
         self.calls.clear()
         self.assertEqual(self.run_install()[0], 0)
-        self.assertEqual([step for step, _ in self.calls], ['dkb_data','lift','compile','dkb_shaders','dkb_shaders','dkb_shaders','dkb_wide','dkb_prompts','dkb_prompts','dkb_prompts','dkb_prompts','dkb_verify','dkb_verify'])
+        self.assertEqual([step for step, _ in self.calls], ['dkb_data','lift','compile','dkb_shaders','dkb_shaders','dkb_shaders','dkb_wide']+['dkb_prompts']*11+['dkb_verify','dkb_verify'])
 
     def test_source_mutation_during_pack_is_not_installed(self):
         def mutate(ctx, step, command):
@@ -951,6 +1414,59 @@ assert '--full-build' in a and pathlib.Path(a[a.index('--expected')+1]).name=='e
         self.assertEqual(self.run_install()[0], 0)
         self.assertEqual(self.calls, [])
 
+    def test_removed_recorded_nup_updates_from_installed_game_data(self):
+        path = self.write_nup()
+        self.assertEqual(self.run_install()[0], 0)
+        old = b.statefile.load(self.dest, b.STATE)
+        path.unlink()
+
+        # An explicit archive or package choice still needs the archive.
+        for archive, package in ((path, None), (None, 'base')):
+            with self.subTest(archive=archive, package=package):
+                self.options.nup, self.options.nup_package = archive, package
+                code, events = self.run_install()
+                self.assertEqual(code, 1, events)
+                self.assertIn('dkb.need_nup', [e.get('id') for e in events])
+
+        self.options.nup = self.options.nup_package = None
+        self.layout = b.replace(self.layout, release='test-update')
+        (self.root / 'runtime/nvn2_lower.cpp').write_text('// changed synthetic runtime')
+        self.calls.clear()
+        code, events = self.run_install()
+        self.assertEqual(code, 0, events)
+        self.assertIn('compile', [step for step, _ in self.calls])
+        state = b.statefile.load(self.dest, b.STATE)
+        self.assertEqual(state['release'], 'test-update')
+        self.assertEqual(state['sources'], old['sources'])
+        self.assertEqual(state['steps']['dkb_data'], old['steps']['dkb_data'])
+
+        # Even an internally valid image must match the install's recorded RomFS hash.
+        (self.romfs / 'other.bin').write_bytes(b'changed RomFS')
+        other_pack = self.loose_pack(self.romfs)
+        for name in ('romfs.bin', 'index.json'):
+            shutil.copyfile(other_pack / name, self.dest / 'romfs' / name)
+        code, events = self.run_install()
+        self.assertEqual(code, 1, events)
+        self.assertIn('dkb.input_changed', [e.get('id') for e in events])
+
+    def test_changed_nup_is_read_when_present_or_explicitly_selected(self):
+        self.write_nup()
+        self.assertEqual(self.run_install()[0], 0)
+        for name in ('game.nup', 'different.nup'):
+            with self.subTest(archive=name):
+                (self.romfs / 'other.bin').write_bytes(name.encode())
+                path = self.write_nup(name=name)
+                if name == 'game.nup':
+                    self.options.nup = None  # use the original archive at its recorded path
+                self.calls.clear()
+                code, events = self.run_install()
+                self.assertEqual(code, 0, events)
+                self.assertIn('dkb_data', [step for step, _ in self.calls])
+                state = b.statefile.load(self.dest, b.STATE)
+                self.assertEqual(state['sources']['nup'], str(path.resolve()))
+                self.assertEqual(b.sha256(self.dest / 'romfs/romfs.bin'),
+                                 b.sha256(self.loose_pack(self.romfs) / 'romfs.bin'))
+
     def test_nup_with_update_builds_the_update_with_merged_romfs(self):
         base_romfs = tree(self.romfs)
         base_exefs = tree(self.exefs)
@@ -1085,8 +1601,8 @@ assert '--full-build' in a and pathlib.Path(a[a.index('--expected')+1]).name=='e
         shutil.copyfile(self.options.translator.with_suffix('.id'), renamed.with_suffix('.id'))
         self.options.translator = renamed
         self.assertEqual(self.run_install()[0], 0)
-        self.assertTrue((self.dest/('totk_xlate'+b.EXE)).is_file())
-        self.assertTrue((self.dest/'totk_xlate.id').is_file())
+        self.assertTrue((self.dest/('dkb_xlate'+b.EXE)).is_file())
+        self.assertTrue((self.dest/'dkb_xlate.id').is_file())
         self.assertFalse((self.dest/renamed.name).exists())
 
     def test_wrong_translator_identity_is_rejected_before_writes(self):
@@ -1101,8 +1617,8 @@ assert '--full-build' in a and pathlib.Path(a[a.index('--expected')+1]).name=='e
         builder.write_text('''
 import json, os, pathlib, sys
 a=sys.argv; out=pathlib.Path(a[a.index('--out')+1]); out.mkdir(parents=True)
-(out/('totk_xlate.exe' if sys.platform=='win32' else 'totk_xlate')).write_bytes(b'synthetic translator')
-(out/'totk_xlate.id').write_text('synthetic-translator-id\\n')
+(out/('dkb_xlate.exe' if sys.platform=='win32' else 'dkb_xlate')).write_bytes(b'synthetic translator')
+(out/'dkb_xlate.id').write_text('synthetic-translator-id\\n')
 (out/'child-environment.json').write_text(json.dumps(dict(os.environ)))
 ''')
         self.temp.mkdir()
@@ -1118,7 +1634,7 @@ a=sys.argv; out=pathlib.Path(a[a.index('--out')+1]); out.mkdir(parents=True)
         # Windows treats environment names case-insensitively, including imported MSBuild properties.
         properties = {key.lower():value for key,value in child.items()}
         self.assertEqual(properties.get('usesharedcompilation'), 'false')
-        self.assertEqual(record['sha256'], b.sha256(self.dest/('totk_xlate'+b.EXE)))
+        self.assertEqual(record['sha256'], b.sha256(self.dest/('dkb_xlate'+b.EXE)))
         self.assertEqual(dict(os.environ), caller)
 
     def test_linked_source_is_rejected_before_writes(self):

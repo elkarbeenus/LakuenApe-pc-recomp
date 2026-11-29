@@ -421,12 +421,100 @@ static void test_cores(Cpu *c) {
     int now, held_max;
     kern_core_stats(&now, &held_max);
     uint32_t cpus = plat_cpu_usable();
-    int gate = !cfg_bool("TOTK_FREE_CORES");   // the kernel's own switch
+    int gate = !cfg_bool("DKB_FREE_CORES");   // the kernel's own switch
     int ok = g_run_max <= 3 && held_max <= 3 && !g_core_clash && (cpus < 4 || g_run_max == 3);
     printf("virtual cores: %d threads x %d runs on %u host CPUs: at most %d running guest code at once, at most %d "
            "core holders (kernel count), %d core-number clashes: %s\n", CORE_WORKERS, CORE_RUNS, cpus, g_run_max,
-           held_max, g_core_clash, !gate ? "not checked (TOTK_FREE_CORES is set)" : ok ? "ok" : "FAIL");
+           held_max, g_core_clash, !gate ? "not checked (DKB_FREE_CORES is set)" : ok ? "ok" : "FAIL");
     CHECK(ok || !gate, "virtual cores");
+}
+
+// ---- directed core hand-off (kernel.c, DKB_SCHED_HANDOFF): threads on core 3 alone. A holder L (priority 50) hands
+// a mutex to a waiter H (40). Case 1: L releases it with ArbitrateUnlock, then runs host code without an SVC for
+// 40 ms, where nothing stops it (the asynchronous preemption only interrupts lifted code); with the hand-off H gets the
+// core as the SVC returns, without it at L's next SVC, 40 ms later. Case 2: L releases it inside
+// WaitProcessWideKeyAtomic, which blocks L, while X (55) waits for the core at the end of a SleepThread; with the
+// hand-off the core goes to H, without it to X, which returns from the SVC and runs host code 40 ms before it exits.
+typedef struct { volatile uint32_t *lock, *key; uint32_t tag; int mode; } HoJob;
+static volatile uint32_t g_hol __attribute__((aligned(8))), g_hok __attribute__((aligned(8)));
+static volatile uint32_t g_ho_h;   // H's handle, for L to watch
+static volatile uint64_t g_ho_t0, g_ho_at, g_ho_xs;   // L's release, H's acquisition, X's sleep start
+static uint64_t a_ho_holder, a_ho_waiter, a_ho_busy;
+
+#define HO_XSLEEP_NS 100000000ll
+
+static void busy_ns(uint64_t ns) {
+    uint64_t until = kern_now_ns() + ns;
+    while (kern_now_ns() < until) plat_pause();
+}
+
+static void ho_holder(Cpu *c) {
+    HoJob *j = arg_p(c, 0);
+    user_lock(c, j->lock, j->tag);
+    while (!g_ho_h || kern_thread_state(g_ho_h) != KERN_WAIT_LOCK) sleep_ms(c, 1);   // the core is free meanwhile
+    if (j->mode == 2)   // holding the core until 10 ms after X's sleep has ended: X waits for it in SleepThread
+        while (kern_now_ns() < g_ho_xs + HO_XSLEEP_NS + 10000000) plat_pause();
+    g_ho_t0 = kern_now_ns();
+    if (j->mode == 1) user_unlock(c, j->lock, j->tag);
+    else sv(c, 0x1C, ga(j->lock), ga(j->key), j->tag, 50000000);   // times out: no one signals the key
+    busy_ns(40000000);
+    exit_thread(c);
+}
+
+static void ho_waiter(Cpu *c) {
+    HoJob *j = arg_p(c, 0);
+    user_lock(c, j->lock, j->tag);
+    g_ho_at = kern_now_ns();
+    user_unlock(c, j->lock, j->tag);
+    exit_thread(c);
+}
+
+static void ho_busy(Cpu *c) {
+    g_ho_xs = kern_now_ns();
+    sv(c, 0x0B, HO_XSLEEP_NS, 0, 0, 0);
+    busy_ns(40000000);
+    exit_thread(c);
+}
+
+static uint32_t on_core3(Cpu *c, uint64_t entry, void *arg, int prio) {
+    uint32_t h = create(c, entry, arg, prio, -2);
+    CHECK(sv(c, 0x0F, h, 3, 1u << 3, 0) == 0, "SetThreadCoreMask %#x to core 3", h);
+    return h;
+}
+
+static double ho_case(Cpu *c, int mode) {
+    g_hol = g_hok = 0;
+    g_ho_h = 0;
+    g_ho_t0 = g_ho_at = g_ho_xs = 0;
+    uint32_t hx = 0;
+    if (mode == 2) {   // X first, so that it is asleep before L takes the core
+        hx = on_core3(c, a_ho_busy, NULL, 55);
+        start(c, hx);
+        while (!g_ho_xs) sleep_ms(c, 1);
+    }
+    HoJob jl = {.lock = &g_hol, .key = &g_hok, .mode = mode}, jh = jl;
+    uint32_t hl = on_core3(c, a_ho_holder, &jl, 50), hh = on_core3(c, a_ho_waiter, &jh, 40);
+    jl.tag = hl;
+    jh.tag = hh;
+    start(c, hl);
+    while (ld(&g_hol) != hl) sleep_ms(c, 1);
+    g_ho_h = hh;
+    start(c, hh);
+    join(c, hh);
+    join(c, hl);
+    if (hx) join(c, hx);
+    return g_ho_at > g_ho_t0 ? (double)(g_ho_at - g_ho_t0) / 1e6 : -1;
+}
+
+static void test_handoff(Cpu *c) {
+    int on = __atomic_load_n(&kern_sched_handoff, __ATOMIC_RELAXED);
+    double d1 = ho_case(c, 1), d2 = ho_case(c, 2);
+    int ok = d1 >= 0 && d2 >= 0 && (!on || (d1 < 15 && d2 < 15));
+    printf("core hand-off (%s): a better waiter got a released mutex's core after %.3f ms (ArbitrateUnlock, holder "
+           "busy 40 ms after it) and %.3f ms (WaitProcessWideKeyAtomic, a worse thread queued for the core): %s\n",
+           on ? "DKB_SCHED_HANDOFF on, want under 15 ms" : "off, about 40 ms expected", d1, d2,
+           !ok ? "FAIL" : on ? "ok" : "ok (not checked)");
+    CHECK(ok, "core hand-off");
 }
 
 // ---- fibers: two fibers switch to each other; each checks its callee-saved registers, sp and tpidr survive
@@ -625,6 +713,7 @@ static void probe_main(Cpu *c) {
     test_arbiter(c);
     test_events(c);
     test_cores(c);
+    test_handoff(c);
     test_fibers(c);
     test_exit(c);
     test_lifted_ticks(c);
@@ -649,6 +738,85 @@ static void plat_worker(void *arg) {
 static int cmp_u64(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return x < y ? -1 : x > y;
+}
+
+// ---- costs the kernel's scheduling pays, printed only (no pass or fail; the numbers depend on the machine): a clock
+// read (kernel.c's core wait counters take a few per wait), a stop and resume of a running thread as the asynchronous
+// preemption does it (kernel.c ap_try: plat_intr_stop, plat_intr_resume, without and with a context write), and a
+// wake-up through a condition variable to a thread blocked on it (kernel.c wake to the waiter's return from block).
+static volatile int g_spin_stop, g_pp_turn;
+static PlatIntr *volatile g_spin_intr;
+static PlatMutex g_ppm = PLAT_MUTEX_INIT;
+static PlatCond g_ppc[2] = {PLAT_COND_INIT, PLAT_COND_INIT};
+static uint64_t g_pp_sent;
+static uint64_t g_pp_lat[400];
+
+static void bench_spinner(void *arg) {
+    (void)arg;
+    g_spin_intr = plat_intr_self();
+    while (!__atomic_load_n(&g_spin_stop, __ATOMIC_RELAXED)) plat_pause();
+}
+
+static void bench_ponger(void *arg) {   // side 1: waits for its turn, notes the wake latency, gives the turn back
+    (void)arg;
+    plat_mutex_lock(&g_ppm);
+    for (int i = 0; i < 400; i++) {
+        while (g_pp_turn != 1) plat_cond_wait(&g_ppc[1], &g_ppm);
+        g_pp_lat[i] = plat_now_ns() - g_pp_sent;
+        g_pp_turn = 0;
+        plat_cond_signal(&g_ppc[0]);
+    }
+    plat_mutex_unlock(&g_ppm);
+}
+
+static void bench_sched(void) {
+    enum { CLK = 1000000, STOPS = 400 };
+    uint64_t t0 = plat_now_ns(), sink = 0;
+    for (int i = 0; i < CLK; i++) sink += plat_now_ns();
+    double clk = (double)(plat_now_ns() - t0) / CLK;
+    g_spin_stop = 0;
+    PlatThread *s = plat_thread_new(bench_spinner, NULL, "probe-kernel spinner");
+    while (s && !g_spin_intr) plat_yield();
+    static uint64_t a[STOPS], b[STOPS];
+    int ok = s && g_spin_intr;
+    for (int i = 0; ok && i < STOPS; i++) {
+        uint64_t rip, rsp, x = plat_now_ns();
+        ok = plat_intr_stop(g_spin_intr, &rip, &rsp);
+        if (ok) plat_intr_resume(g_spin_intr, 0);
+        uint64_t y = plat_now_ns();
+        if (ok) ok = plat_intr_stop(g_spin_intr, &rip, &rsp);
+        if (ok) plat_intr_resume(g_spin_intr, rip);   // a context write sending it back where it was
+        a[i] = y - x, b[i] = plat_now_ns() - y;
+        plat_sleep_ns(20000);
+    }
+    g_spin_stop = 1;
+    if (s) plat_thread_join(s);
+    if (g_spin_intr) plat_intr_free(g_spin_intr);
+    if (ok) {
+        qsort(a, STOPS, sizeof *a, cmp_u64);
+        qsort(b, STOPS, sizeof *b, cmp_u64);
+    }
+    PlatThread *p = plat_thread_new(bench_ponger, NULL, "probe-kernel ponger");
+    plat_mutex_lock(&g_ppm);
+    for (int i = 0; p && i < 400; i++) {
+        plat_mutex_unlock(&g_ppm);
+        plat_sleep_ns(i & 1 ? 0 : 50000);   // half the wake-ups find the waiter asleep a while, half just after
+        plat_mutex_lock(&g_ppm);
+        g_pp_sent = plat_now_ns();
+        g_pp_turn = 1;
+        plat_cond_signal(&g_ppc[1]);
+        while (g_pp_turn != 0) plat_cond_wait(&g_ppc[0], &g_ppm);
+    }
+    plat_mutex_unlock(&g_ppm);
+    if (p) {
+        plat_thread_join(p);
+        qsort(g_pp_lat, 400, sizeof *g_pp_lat, cmp_u64);
+    }
+    printf("  scheduling costs: clock read %.1f ns; stop and resume of a running thread %s median %.1f us p90 %.1f max "
+           "%.1f, with a context write median %.1f us p90 %.1f max %.1f; condition variable wake-up median %.1f us p90 "
+           "%.1f max %.1f (%llu)\n", clk, ok ? "" : "(failed)", a[STOPS / 2] / 1e3, a[STOPS * 9 / 10] / 1e3,
+           a[STOPS - 1] / 1e3, b[STOPS / 2] / 1e3, b[STOPS * 9 / 10] / 1e3, b[STOPS - 1] / 1e3, g_pp_lat[200] / 1e3,
+           g_pp_lat[360] / 1e3, g_pp_lat[399] / 1e3, (unsigned long long)(sink & 1));
 }
 
 static void test_platform(void) {
@@ -686,7 +854,234 @@ static void test_platform(void) {
     qsort(over, N, sizeof *over, cmp_u64);
     printf("  plat_sleep_ns(1 ms) overshoot: median %.3f ms, max %.3f ms\n", over[N / 2] / 1e6, over[N - 1] / 1e6);
     CHECK(over[N / 2] < 500000, "plat_sleep_ns(1 ms) median overshoot %.3f ms (want < 0.5)", over[N / 2] / 1e6);
+    bench_sched();
 }
+
+// ---- a redirect of a thread that faults in a loop (kernel.c ap_try against the lazy heap's first touches), plus the
+// synchronous fault-handler redirect hook (platform/win32.c plat_mem_fault_ret_hook). A host thread writes every 64th
+// byte of a 64 MiB guest heap that SetHeapSize leaves reserved under DKB_HEAP_LAZY, so each chunk faults into
+// fault_veh, then shrinks the heap to nothing and starts again. Another thread stops it as ap_try does, and when its
+// rip is in the loop sends it to a stub that counts its arrival, clears the pending flag and jumps back. A redirect still
+// pending after RF_LOST_NS is lost (the stub never ran). Two async rounds (redirecting every stop vs refusing stops
+// above 1, DKB_AP_SAFE), followed by a synchronous pass with plat_mem_fault_ret_hook registered. x86-64 Windows only.
+#if defined(_WIN32) && defined(__x86_64__)
+#define RF_HEAP (64ull << 20)
+#define RF_STOPS 6000
+#define RF_LOST_NS 50000000ull
+void probe_rf_touch(uint8_t *p, uint64_t n);
+void probe_rf_touch_end(void);
+void probe_rf_stub(void);
+volatile uint64_t probe_rf_ret, probe_rf_taken;
+volatile int probe_rf_pending;
+__asm__(".text\n"
+        ".globl probe_rf_touch\n"
+        ".globl probe_rf_touch_end\n"
+        ".globl probe_rf_stub\n"
+        ".p2align 4\n"
+        "probe_rf_touch:\n"   // rcx: p, rdx: n
+        "    xorl %eax, %eax\n"
+        "1:  movq %rax, (%rcx,%rax)\n"
+        "    addq $64, %rax\n"
+        "    cmpq %rdx, %rax\n"
+        "    jb 1b\n"
+        "    ret\n"
+        "probe_rf_touch_end:\n"
+        "    nop\n"
+        ".p2align 4\n"
+        "probe_rf_stub:\n"   // as kernel.c kern_ap_stub: the flags are the loop's, the return slot is reserved first
+        "    leaq -8(%rsp), %rsp\n"
+        "    pushfq\n"
+        "    pushq %rax\n"
+        "    movq probe_rf_ret(%rip), %rax\n"
+        "    movq %rax, 16(%rsp)\n"
+        "    lock incq probe_rf_taken(%rip)\n"
+        "    movl $0, probe_rf_pending(%rip)\n"
+        "    popq %rax\n"
+        "    popfq\n"
+        "    ret\n");
+
+static PlatIntr *volatile g_rf_intr;
+static volatile int g_rf_stop;
+static volatile uint64_t g_rf_passes, g_rf_hook_sent;
+
+static void rf_worker(void *arg) {
+    (void)arg;
+    g_rf_intr = plat_intr_self();
+    while (!__atomic_load_n(&g_rf_stop, __ATOMIC_RELAXED)) {
+        uint64_t base = 0;
+        if (mem_set_heap_size(RF_HEAP, &base) != 0) break;
+        probe_rf_touch((uint8_t *)(uintptr_t)base, RF_HEAP);
+        mem_set_heap_size(0, NULL);
+        g_rf_passes++;
+    }
+}
+
+static void rf_fault_ret_hook(uint64_t *rip) {
+    const uintptr_t lo = (uintptr_t)probe_rf_touch, hi = (uintptr_t)probe_rf_touch_end;
+    if (*rip < lo || *rip >= hi) return;
+    probe_rf_ret = *rip;
+    __atomic_add_fetch(&g_rf_hook_sent, 1, __ATOMIC_RELAXED);
+    *rip = (uint64_t)(uintptr_t)probe_rf_stub;
+}
+
+static void test_redirect_fault(void) {
+    uint64_t faults0 = plat_mem_lazy_faults();
+    g_rf_stop = 0;
+    g_rf_passes = 0;
+    PlatThread *w = plat_thread_new(rf_worker, NULL, "probe-kernel faulter");
+    while (w && !g_rf_intr) plat_yield();
+    if (!w || !g_rf_intr) {
+        CHECK(0, "redirect-fault: worker did not start");
+        return;
+    }
+    const uintptr_t lo = (uintptr_t)probe_rf_touch, hi = (uintptr_t)probe_rf_touch_end;
+    for (int safe = 0; safe < 2; safe++) {
+        uint64_t seen[5] = {0}, sent[5] = {0}, lost[5] = {0}, refused = 0, outside = 0, taken0 = probe_rf_taken;
+        for (int i = 0; i < RF_STOPS; i++) {
+            uint64_t rip, rsp;
+            int st = plat_intr_stop(g_rf_intr, &rip, &rsp);
+            if (!st) continue;
+            seen[st]++;
+            if (rip < lo || rip >= hi) {
+                outside++;
+                plat_intr_resume(g_rf_intr, 0);
+            } else if (safe && st > 1) {
+                refused++;
+                plat_intr_resume(g_rf_intr, 0);
+            } else {
+                probe_rf_ret = rip;
+                __atomic_store_n(&probe_rf_pending, 1, __ATOMIC_SEQ_CST);
+                if (!plat_intr_resume(g_rf_intr, (uint64_t)(uintptr_t)probe_rf_stub)) {
+                    probe_rf_pending = 0;
+                    continue;
+                }
+                sent[st]++;
+                uint64_t t0 = plat_now_ns();
+                while (__atomic_load_n(&probe_rf_pending, __ATOMIC_SEQ_CST) && plat_now_ns() - t0 < RF_LOST_NS)
+                    plat_pause();
+                if (__atomic_load_n(&probe_rf_pending, __ATOMIC_SEQ_CST)) {
+                    lost[st]++;
+                    probe_rf_pending = 0;
+                }
+            }
+            for (volatile int s = 0; s < (i * 7919) % 20000; s++) {}   // stop at a varying point of the loop
+        }
+        uint64_t ns = 0, nl = 0;
+        for (int k = 0; k < 5; k++) ns += sent[k], nl += lost[k];
+        printf("  redirect-fault (%s): stops: plain %llu, in an exception's dispatch %llu, in a system call %llu, "
+               "unreported %llu; outside the loop %llu, refused %llu; sent %llu (plain %llu, exception %llu, system "
+               "call %llu, unreported %llu), reached the stub %llu, lost %llu (plain %llu, exception %llu, system call "
+               "%llu, unreported %llu)\n",
+               safe ? "refusing stops above 1" : "redirecting every stop in the loop", (unsigned long long)seen[1],
+               (unsigned long long)seen[2], (unsigned long long)seen[3], (unsigned long long)seen[4],
+               (unsigned long long)outside, (unsigned long long)refused, (unsigned long long)ns,
+               (unsigned long long)sent[1], (unsigned long long)sent[2], (unsigned long long)sent[3],
+               (unsigned long long)sent[4], (unsigned long long)(probe_rf_taken - taken0), (unsigned long long)nl,
+               (unsigned long long)lost[1], (unsigned long long)lost[2], (unsigned long long)lost[3],
+               (unsigned long long)lost[4]);
+        CHECK(probe_rf_taken - taken0 + nl == ns, "redirect-fault: %llu reached the stub and %llu lost of %llu sent",
+              (unsigned long long)(probe_rf_taken - taken0), (unsigned long long)nl, (unsigned long long)ns);
+        if (safe) CHECK(nl == 0 && ns > 0, "redirect-fault: %llu of %llu redirects lost while refusing",
+                        (unsigned long long)nl, (unsigned long long)ns);
+    }
+    g_rf_stop = 1;
+    plat_thread_join(w);
+    plat_intr_free(g_rf_intr);
+    g_rf_intr = NULL;
+    printf("  redirect-fault: %llu heap passes, %llu lazy-heap faults\n", (unsigned long long)g_rf_passes,
+           (unsigned long long)(plat_mem_lazy_faults() - faults0));
+
+    uint64_t base = 0, hfaults0 = plat_mem_lazy_faults(), htaken0 = probe_rf_taken;
+    g_rf_hook_sent = 0;
+    CHECK(mem_set_heap_size(RF_HEAP, &base) == 0 && base, "fault-ret-hook: SetHeapSize(%llu) failed",
+          (unsigned long long)RF_HEAP);
+    if (base) {
+        plat_mem_fault_ret_hook(rf_fault_ret_hook);
+        probe_rf_touch((uint8_t *)(uintptr_t)base, RF_HEAP);
+        plat_mem_fault_ret_hook(NULL);
+        uint64_t hfaults = plat_mem_lazy_faults() - hfaults0, htaken = probe_rf_taken - htaken0, mismatches = 0;
+        for (uint64_t off = 0; off < RF_HEAP; off += 64)
+            if (*(const volatile uint64_t *)(uintptr_t)(base + off) != off) mismatches++;
+        mem_set_heap_size(0, NULL);
+        printf("  fault-ret-hook: %llu lazy-heap faults, %llu redirected, %llu reached the stub, %llu store "
+               "mismatches\n",
+               (unsigned long long)hfaults, (unsigned long long)g_rf_hook_sent, (unsigned long long)htaken,
+               (unsigned long long)mismatches);
+        CHECK(g_rf_hook_sent > 0 && htaken == g_rf_hook_sent,
+              "fault-ret-hook: %llu redirected vs %llu reached the stub", (unsigned long long)g_rf_hook_sent,
+              (unsigned long long)htaken);
+        CHECK(mismatches == 0, "fault-ret-hook: %llu store mismatches after fault redirect",
+              (unsigned long long)mismatches);
+    }
+
+    // Mid-chunk first touches (platform/win32.c lazy_commit_mbi): VirtualQuery on a mid-chunk fault reports BaseAddress
+    // at the faulting page, not the chunk start. Verify both 64 KiB and 256 KiB (DKB_LAZY_CHUNK_KB) chunks commit the
+    // lower reserved pages, preserve a pre-committed read-only page inside the chunk, and mark lazy_map across the
+    // whole chunk.
+    const uint64_t chunks[2] = {0x10000ull, 0x40000ull};
+    const char *orig_kb_s = cfg_get("DKB_LAZY_CHUNK_KB");
+    uint64_t orig_chunk = (orig_kb_s && *orig_kb_s && strtoull(orig_kb_s, NULL, 10) >= 64)
+                              ? strtoull(orig_kb_s, NULL, 10) << 10
+                              : 0x10000ull;
+    int mid_ok = 1, mid_skipped = 0;
+    for (int ci = 0; ci < 2; ci++) {
+        uint64_t ch = chunks[ci], hb = 0;
+        plat_mem_lazy_chunk(ch);
+        if (mem_set_heap_size(4ull << 20, &hb) != 0 || !hb) {
+            CHECK(0, "lazy-mid-chunk %llu KiB: SetHeapSize failed", (unsigned long long)(ch >> 10));
+            mid_ok = 0;
+            continue;
+        }
+        uint64_t c0 = (hb + ch - 1) & ~(ch - 1), end = 0;
+        if (plat_mem_state(c0, c0 + 0x1000, &end) != PLAT_MEM_RESERVED) {
+            mid_skipped = 1;
+            mem_set_heap_size(0, NULL);
+            break;
+        }
+        // Case 1: all-reserved chunk, first touch on its last page.
+        *(volatile uint64_t *)(uintptr_t)(c0 + ch - 0x1000) = 0x1122334455667788ull;
+        int st0 = plat_mem_state(c0, c0 + ch, &end);
+        int known0 = 0;
+        uint64_t run0 = plat_mem_lazy_run(c0, c0 + ch, &known0);
+        int ok0 = st0 == PLAT_PROT_RW && end == c0 + ch && known0 == 1 && run0 == c0 + ch;
+        CHECK(ok0, "lazy-mid-chunk %llu KiB plain: state=%d end=%#llx want=%#llx known=%d run=%#llx",
+              (unsigned long long)(ch >> 10), st0, (unsigned long long)end, (unsigned long long)(c0 + ch), known0,
+              (unsigned long long)run0);
+
+        // Case 2: lower pages reserved, one middle page pre-committed read-only, upper pages reserved; fault on last page.
+        uint64_t c1 = c0 + ch, ro_page = c1 + 0x2000;
+        int prep = plat_mem_commit(ro_page, 0x1000);
+        if (prep) {
+            *(volatile uint64_t *)(uintptr_t)ro_page = 0xCAFEBABE12345678ull;
+            prep = plat_mem_protect(ro_page, 0x1000, PLAT_PROT_READ);
+        }
+        CHECK(prep, "lazy-mid-chunk %llu KiB: pre-commit read-only page failed", (unsigned long long)(ch >> 10));
+        *(volatile uint64_t *)(uintptr_t)(c1 + ch - 0x1000) = 0xDEADBEEF87654321ull;
+        uint64_t end_lo = 0, end_ro = 0, end_hi = 0;
+        int st_lo = plat_mem_state(c1, ro_page, &end_lo);
+        int st_ro = plat_mem_state(ro_page, ro_page + 0x1000, &end_ro);
+        int st_hi = plat_mem_state(ro_page + 0x1000, c1 + ch, &end_hi);
+        uint64_t ro_val = *(const volatile uint64_t *)(uintptr_t)ro_page;
+        int known1 = 0;
+        uint64_t run1 = plat_mem_lazy_run(c1, c1 + ch, &known1);
+        int ok1 = st_lo == PLAT_PROT_RW && end_lo == ro_page && st_ro == PLAT_PROT_READ && end_ro == ro_page + 0x1000 &&
+                  ro_val == 0xCAFEBABE12345678ull && st_hi == PLAT_PROT_RW && end_hi == c1 + ch && known1 == 1 &&
+                  run1 == c1 + ch;
+        CHECK(ok1,
+              "lazy-mid-chunk %llu KiB mixed: lo=(%d,%#llx) ro=(%d,%#llx,%#llx) hi=(%d,%#llx) known=%d run=%#llx",
+              (unsigned long long)(ch >> 10), st_lo, (unsigned long long)end_lo, st_ro, (unsigned long long)end_ro,
+              (unsigned long long)ro_val, st_hi, (unsigned long long)end_hi, known1, (unsigned long long)run1);
+        plat_mem_protect(ro_page, 0x1000, PLAT_PROT_RW);
+        mid_ok &= ok0 && ok1 && prep;
+        mem_set_heap_size(0, NULL);
+    }
+    plat_mem_lazy_chunk(orig_chunk);
+    printf("  lazy-mid-chunk (64 KiB, 256 KiB; plain + mixed read-only page): %s\n",
+           mid_skipped ? "skipped (DKB_HEAP_LAZY=0)" : mid_ok ? "ok" : "FAIL");
+}
+#else
+static void test_redirect_fault(void) { printf("  redirect-fault: skipped (x86-64 Windows only)\n"); }
+#endif
 
 int probe_kernel(void) {
     a_lock_waiter = hostfn_register("probe-kernel lock waiter", lock_waiter);
@@ -701,6 +1096,9 @@ int probe_kernel(void) {
     a_fiber_exit_thread = hostfn_register("probe-kernel fiber exit thread", fiber_exit_thread);
     a_fiber_exit_fn = hostfn_register("probe-kernel fiber exit", fiber_exit_fn);
     a_tick_worker = hostfn_register("probe-kernel tick worker", tick_worker);
+    a_ho_holder = hostfn_register("probe-kernel hand-off holder", ho_holder);
+    a_ho_waiter = hostfn_register("probe-kernel hand-off waiter", ho_waiter);
+    a_ho_busy = hostfn_register("probe-kernel hand-off busy", ho_busy);
     a_fib_init = hostfn_register(KERN_SYM_INITIALIZE_FIBER, kern_fiber_initialize);   // the loader's addresses
     a_fib_fin = hostfn_register(KERN_SYM_FINALIZE_FIBER, kern_fiber_finalize);
     a_fib_switch = hostfn_register(KERN_SYM_SWITCH_TO_FIBER, kern_fiber_switch);
@@ -712,6 +1110,7 @@ int probe_kernel(void) {
         return 1;
     }
     test_platform();
+    test_redirect_fault();
     kern_run_on_guest_main(probe_main);
     RtStats s = rt_stats();
     printf("stats: %llu SVCs, %llu threads, %llu host calls\n", (unsigned long long)s.svcs,

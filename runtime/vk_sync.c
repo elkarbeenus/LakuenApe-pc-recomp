@@ -50,7 +50,7 @@ static int stop;
 static Pending *queue;            // side effects in the order they were added
 static int qhead, qn, qcap;
 
-// ---- GPU time (TOTK_TRACE=perf): each submission part (vk_sync_split) writes a timestamp when it starts and when it
+// ---- GPU time (DKB_TRACE=perf): each submission part (vk_sync_split) writes a timestamp when it starts and when it
 // ends, into a ring of query pairs. The completion thread reads a pair once the part's value is reached and adds the
 // part's interval to the busy time, counting overlap with the previous part once. Off (one log line) when the queue
 // family has no timestamp bits or the period is 0. Upload batches (vk_memory.c) are not timed.
@@ -65,7 +65,7 @@ static int ts_cur = -1;                    // the pair of the part being recorde
 static uint64_t ts_last_end;               // completion thread: end of the latest part read (ticks)
 static volatile int64_t ts_busy_ns, ts_parts, ts_missed;
 
-// On the first submission that wants timing (perf_gpu_timing: TOTK_TRACE=perf or the full performance overlay).
+// On the first submission that wants timing (perf_gpu_timing: DKB_TRACE=perf or the full performance overlay).
 static void ts_setup(VkCtx *c) {
     ts_state = -1;
     uint32_t nq = 0;
@@ -93,14 +93,14 @@ static void ts_setup(VkCtx *c) {
 }
 
 // What the replay part being timed draws and dispatches (vk_sync_note), kept with its pair: a part that runs on the GPU
-// for at least TOTK_PERF_SLOW_GPU_MS (default 100) gets a line naming its work, at most 200 lines. A respawn in the
+// for at least DKB_PERF_SLOW_GPU_MS (default 100) gets a line naming its work, at most 200 lines. A respawn in the
 // Ingot Isle Cave-In section (#10) spent about 16.8 s of GPU time per frame inside the replay's parts.
 #define NOTE_PAIRS 6
 #define NOTE_ARGS 65536   // indirect argument addresses and storage writes kept per part
 // size 0: an indirect draw's arguments at addr, drawn by stages a/b; else a storage write of [addr, addr+size) by
 // stage a, in recording order with the draws.
 typedef struct { uint64_t addr, a, b, size; } NoteArg;
-typedef struct PassMark { uint32_t q; uint64_t key; } PassMark;   // TOTK_PASS_GPU (vk_sync_mark)
+typedef struct PassMark { uint32_t q; uint64_t key; } PassMark;   // DKB_PASS_GPU (vk_sync_mark)
 typedef struct VkSyncNote {
     uint32_t draws, draws_ind, dispatches, dispatches_ind, pairs;
     uint64_t max_work, max_a, max_b;               // the largest direct draw (vertices x instances) or dispatch (groups)
@@ -108,7 +108,7 @@ typedef struct VkSyncNote {
     uint64_t last_a, last_b;                       // the stages of the last noted draw or dispatch
     NoteArg *args;                                 // indirect draws whose arguments the host can read (malloc'd)
     uint32_t nargs, cap;
-    struct PassMark *marks;                        // TOTK_PASS_GPU: timestamps at the pass edges (malloc'd)
+    struct PassMark *marks;                        // DKB_PASS_GPU: timestamps at the pass edges (malloc'd)
     uint32_t nmarks, mcap;
 } PartNote;
 static PartNote note;   // the part being recorded (sub_lock, like ts_cur)
@@ -153,7 +153,7 @@ static void note_pair(PartNote *n, uint64_t a, uint64_t b) {
 void vk_sync_note(int kind, uint64_t a, uint64_t b, uint64_t work) {
     PartNote *n = note_cur();
     if (!n) return;
-    if (kind >= 2 && n == &note && n->nmarks) {   // TOTK_PASS_GPU: a dispatch's mark takes its compute stage's name
+    if (kind >= 2 && n == &note && n->nmarks) {   // DKB_PASS_GPU: a dispatch's mark takes its compute stage's name
         uint64_t *k = &n->marks[n->nmarks - 1].key;
         if (*k == (2 | 251 << 2)) *k = a << 10 | 252 << 2 | 2;   // vk_exec.c walk marks a dispatch with 251
     }
@@ -187,7 +187,7 @@ static void note_fold(PartNote *to, const PartNote *n) {
 
 typedef struct { uint32_t pair, noted, prologue; uint64_t fence; PartNote note; } TsRead;
 
-// TOTK_PASS_GPU=1 with the perf trace: the replay thread writes a timestamp where each of its render passes begins
+// DKB_PASS_GPU=1 with the perf trace: the replay thread writes a timestamp where each of its render passes begins
 // (after the barrier before it) and ends (vk_sync_mark), and the GPU time between two marks of a part goes to the key
 // of the first: the pass's targets (vk_exec.c vk_exec_pass_begin), or 0 for what runs outside passes (barriers,
 // dispatches, copies, clears). Every 600 frames the perf trace lists the costliest keys. Marks of a part that the
@@ -305,7 +305,7 @@ static void slow_part(const TsRead *t, double ms) {
     static double slow_ms = -1;
     static int lines;
     if (slow_ms < 0) {
-        const char *e = cfg_get("TOTK_PERF_SLOW_GPU_MS");
+        const char *e = cfg_get("DKB_PERF_SLOW_GPU_MS");
         slow_ms = e && atof(e) > 0 ? atof(e) : 100;
     }
     if (!t->noted || ms < slow_ms || lines >= 200) return;
@@ -430,7 +430,7 @@ static void ts_close(VkCommandBuffer cb, int pair, uint64_t fence, PartNote *n) 
     vk_completion_add(fence, ts_read_cb, t);
 }
 
-// Begins the part: vkBeginCommandBuffer, the submit crumb, the start timestamp, then rec_begin. TOTK_REC_BEGIN=1 has
+// Begins the part: vkBeginCommandBuffer, the submit crumb, the start timestamp, then rec_begin. DKB_REC_BEGIN=1 has
 // the recorder thread make the first three (rec_begin_part).
 static void part_begin(VkCommandBuffer cb, uint64_t fence) {
     ts_cur = ts_pick();
@@ -479,10 +479,10 @@ WEAK int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint
 }
 
 // How many 100 ms waits in a row may time out with the timeline standing still before the GPU counts as hung: 30 s, or
-// TOTK_GPU_HANG_S seconds (0: never). Timeouts are counted, not wall time, so a suspended PC or a process stopped in a
+// DKB_GPU_HANG_S seconds (0: never). Timeouts are counted, not wall time, so a suspended PC or a process stopped in a
 // debugger adds nothing.
 static unsigned hang_limit(void) {
-    const char *e = cfg_get("TOTK_GPU_HANG_S");
+    const char *e = cfg_get("DKB_GPU_HANG_S");
     long s = e && *e ? strtol(e, NULL, 10) : 30;
     return s <= 0 ? 0 : s > 3600 ? 36000u : (unsigned)s * 10u;
 }
@@ -497,7 +497,7 @@ static void gpu_hang(uint64_t want, uint64_t newest, unsigned waits) {
     rt_log("vk: GPU hang: submission %llu of %llu issued has not finished after %u s without the device reporting a loss",
            (unsigned long long)want, (unsigned long long)newest, waits / 10);
     vk_device_fault_report(VK_ERROR_DEVICE_LOST);
-    rt_fatal("vk: the GPU stopped answering (no submission finished for %u s; TOTK_GPU_HANG_S=0 turns this check off)",
+    rt_fatal("vk: the GPU stopped answering (no submission finished for %u s; DKB_GPU_HANG_S=0 turns this check off)",
              waits / 10);
 }
 
@@ -550,7 +550,7 @@ void vk_sync_start(void) {
     if (__atomic_load_n(&started, __ATOMIC_ACQUIRE)) return;
     plat_mutex_lock(&start_lock);
     if (!started) {
-        if (!vk_init()) rt_fatal("vk: no usable Vulkan device (see the vk: lines above; TOTK_GPU=null runs without a GPU)");
+        if (!vk_init()) rt_fatal("vk: no usable Vulkan device (see the vk: lines above; DKB_GPU=null runs without a GPU)");
         VkCtx *c = vk_ctx();
         VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                       .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -575,7 +575,7 @@ void vk_sync_start(void) {
         completion_thread = plat_thread_new(completion_main, c, "vk completion");
         if (!completion_thread) rt_fatal("vk: cannot start the completion thread");
         __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
-        vk_astc_mode();   // decides TOTK_ASTC and builds the ASTC decoder now, not at the first ASTC upload
+        vk_astc_mode();   // decides DKB_ASTC and builds the ASTC decoder now, not at the first ASTC upload
     }
     plat_mutex_unlock(&start_lock);
 }
@@ -612,7 +612,7 @@ static CmdSlot *take_slot(VkCtx *c, uint64_t fence) {
 // residency work for it there (#397).
 VkResult vk_sync_queue_submit(const VkSubmitInfo2 *si, VkFence fence, uint64_t value) {
     static int32_t slow;
-    uint64_t ph = perf_ph_begin_cpu();   // a part submitted from inside the replay (split_impl), TOTK_TRACE=perf
+    uint64_t ph = perf_ph_begin_cpu();   // a part submitted from inside the replay (split_impl), DKB_TRACE=perf
     uint64_t t0 = kern_now_ns();
     vk_queue_lock();
     uint64_t t1 = kern_now_ns();
@@ -634,22 +634,35 @@ VkResult vk_sync_queue_submit(const VkSubmitInfo2 *si, VkFence fence, uint64_t v
 // submitted right before the part that needs them and timed like a part; VK_NULL_HANDLE when there are none. After the
 // part was recorded, sub_lock held; may move slots[].
 // First brings the shadow storage up to date with the CPU's writes, which needs no command buffer.
-// cmd_pool is externally synchronised and the recorder thread may be using it: with TOTK_REC_BEGIN=1, part_begin queues
+// cmd_pool is externally synchronised and the recorder thread may be using it: with DKB_REC_BEGIN=1, part_begin queues
 // the next part's vkBeginCommandBuffer into the ring, and vk_sync_split_insert comes after that. The ring is drained
 // before the pool is touched here (a no-op after rec_end_cb, which drains it already).
-// TOTK_TRACE=perf: a part of the replay (perf.c ph_frame) when the recording calls it (a split part's); the
+// DKB_TRACE=perf: a part of the replay (perf.c ph_frame) when the recording calls it (a split part's); the
 // submission's last prologue comes after the recording and is counted only in the mirror line's prologue time.
-static VkCommandBuffer prologue_impl(VkCtx *c, uint64_t fence);
-static VkCommandBuffer prologue(VkCtx *c, uint64_t fence) {
+static VkCommandBuffer prologue_impl(VkCtx *c, uint64_t fence, uint32_t upto);
+static VkCommandBuffer prologue_for(VkCtx *c, uint64_t fence, uint32_t upto) {
     uint64_t ph = perf_ph_begin_cpu();
-    VkCommandBuffer cb = prologue_impl(c, fence);
+    VkCommandBuffer cb = prologue_impl(c, fence, upto);
     perf_ph_end(PERF_PH_PROLOGUE, ph);
     return cb;
 }
+static VkCommandBuffer prologue(VkCtx *c, uint64_t fence) { return prologue_for(c, fence, UINT32_MAX); }
 
-static VkCommandBuffer prologue_impl(VkCtx *c, uint64_t fence) {
-    vk_mem_shadow_sync();   // shadow storage: the CPU's writes go in before the part is submitted
-    if (!vk_mem_mirror_pending()) return VK_NULL_HANDLE;
+// DKB_SHADOW_RESYNC (on by default; 0 as before): the shadow storage is synced a second time once the part's mirror
+// copies are recorded (prologue_impl).
+static int shadow_resync(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("SHADOW_RESYNC", "1") != 0;
+    return on;
+}
+
+static VkCommandBuffer prologue_impl(VkCtx *c, uint64_t fence, uint32_t upto) {
+    vk_mem_shadow_sync_pools();   // shadow storage: the CPU's writes go in before the part is submitted
+    if (!vk_mem_mirror_pending_for(upto)) {
+        vk_mem_shadow_sync_done();
+        vk_mem_mirror_part_done(upto);
+        return VK_NULL_HANDLE;
+    }
     rec_drain();
     int i = claim_slot(c, fence);   // before reading slots: the claim may move it
     VkCommandBuffer cb = slots[i].cb;
@@ -657,15 +670,26 @@ static VkCommandBuffer prologue_impl(VkCtx *c, uint64_t fence) {
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(cb, &bi);
     int pair = ts_open(cb);
-    vk_mem_mirror_prologue(cb, fence);
+    vk_mem_mirror_prologue(cb, fence, upto);
+    // The copies just recorded go from the shadow to the mirrors, and the GPU reads the shadow when it runs them. A
+    // thread recording slices of a held pass (vk_exec.c par_defer) may resolve a pool after the sync above and queue
+    // its pages, or its new mirror's first fill, before the copy list was taken: the mirror then got the shadow's old
+    // bytes for them and the pages counted as uploaded, and stray triangles crossed the scene with two pass ends held
+    // (#479). The list is closed now, so a second sync covers the pools marked since the first one: those resolved
+    // since, and those whose mirror queued pages or a first fill since (vk_memory.c mirror_sync and mirror_create mark
+    // the pool themselves, because the first sync may have taken the mark of the resolve that came before them).
+    // Center of the Divide (3.2.0, 4 replay threads, a recorded walk with a shot every second): no run of 5 had a
+    // stray triangle against 3 of 3 without it.
+    if (shadow_resync()) vk_mem_shadow_sync_pools();
+    vk_mem_shadow_sync_done();
     ts_close(cb, pair, fence, NULL);
     vkEndCommandBuffer(cb);
     return cb;
 }
 
-// The parts vk_sync_split_defer left open, oldest first: command buffer, the value it belongs to, timing (sub_lock).
+// The parts vk_sync_split_defer left open, oldest first: command buffer, the value it belongs to, timing, write-back tag (sub_lock).
 #define HELD_MAX 8
-static struct { int ts; VkCommandBuffer cb; uint64_t fence; PartNote note; } held[HELD_MAX];
+static struct { int ts; VkCommandBuffer cb; uint64_t fence; uint32_t wb_tag; PartNote note; } held[HELD_MAX];
 static int held_head, held_n;
 
 // Replay thread (sub_lock), as it collects a pass's slices (vk_exec.c par_notes). held_front: the slices execute in the
@@ -731,12 +755,12 @@ static VkCommandBuffer split_impl(int wait) {
 
 VkCommandBuffer vk_sync_split(void) { return split_impl(0); }
 
-VkCommandBuffer vk_sync_split_defer(void) {
+VkCommandBuffer vk_sync_split_defer(uint32_t wb_tag) {
     if (held_n == HELD_MAX) rt_fatal("vk: more than %d split parts held back", HELD_MAX);
     VkCommandBuffer cb = slots[cur_slot].cb;
     rec_end();   // the recorder has made every call queued for cb; cb stays open, and its slot claimed for cur_fence
     typeof(held[0]) *h = &held[(held_head + held_n++) % HELD_MAX];
-    h->cb = cb, h->fence = cur_fence, h->ts = ts_cur, h->note = note;
+    h->cb = cb, h->fence = cur_fence, h->ts = ts_cur, h->wb_tag = wb_tag, h->note = note;
     ts_cur = -1, note.args = NULL, note.marks = NULL;   // the note's lists moved to the held part
     vk_upload_flush(0);   // the uploads the part asked for so far precede it in queue order
     CmdSlot *s = take_slot(vk_ctx(), cur_fence);
@@ -768,7 +792,7 @@ void vk_sync_split_finish(void (*tail)(VkCommandBuffer cb, void *arg), void *arg
     if (rec_call(held_end, &e)) rec_drain();   // after the calls queued before it, then the wait for the end
     else rec_drain(), held_end(&e);
     vk_upload_flush(0);
-    VkCommandBuffer pro = prologue(c, h.fence);
+    VkCommandBuffer pro = prologue_for(c, h.fence, h.wb_tag);
     VkCommandBufferSubmitInfo cbi[2] = {{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = pro},
                                         {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = h.cb}};
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = pro ? 2 : 1,
@@ -783,7 +807,7 @@ void vk_sync_split_finish(void (*tail)(VkCommandBuffer cb, void *arg), void *arg
 
 // A part recorded by the helper thread (vk_spec.h) goes into the queue between two of the replay thread's: the caller
 // has just split, so the part before is ended and on its way, and nothing of the part after is recorded yet. The ring
-// may still hold that part's submit and, with TOTK_REC_BEGIN=1, the next part's begin, so prologue drains it before it
+// may still hold that part's submit and, with DKB_REC_BEGIN=1, the next part's begin, so prologue drains it before it
 // records the mirror copies from the same command pool.
 // The recorder submits it in ring order, behind that part; without the recorder it is submitted here, once the
 // recorder's own submits are through. Not timed (ts_open): the perf trace's GPU figure leaves a helper part out.
@@ -831,7 +855,7 @@ static uint64_t submit_record(VkSyncRecordFn record, void *context, uint64_t sub
     plat_mutex_lock(&sub_lock);
     // Keep texture freshness stable while another guest submission is recording.
     if (guest) vk_texture_new_submit();
-    vk_mem_dirty_submit();   // TOTK_TRACE=perf: what a mirror would upload before this submit
+    vk_mem_dirty_submit();   // DKB_TRACE=perf: what a mirror would upload before this submit
     uint64_t fence = __atomic_load_n(&issued, __ATOMIC_ACQUIRE) + 1;
     cur_fence = fence;
     // A texture alias can retire an image or view used earlier in this recording. Collection must wait for this
@@ -839,7 +863,7 @@ static uint64_t submit_record(VkSyncRecordFn record, void *context, uint64_t sub
     vk_mem_protect_until(fence);
     CmdSlot *s = take_slot(c, fence);
     uint64_t t0 = perf_begin();
-    int ph = perf_ph_replay_begin();   // TOTK_TRACE=perf: the parts of the replay (perf.c ph_frame)
+    int ph = perf_ph_replay_begin();   // DKB_TRACE=perf: the parts of the replay (perf.c ph_frame)
     part_begin(s->cb, fence);
     int recorded = record(s->cb, fence, submitted_ticks, context);
     held_none("the end of a submission");
@@ -953,6 +977,12 @@ static int fence_wait_impl(uint64_t value, uint64_t timeout_ns) {
             }
         }
         ok = done >= value;
+        // A wait of a second or more that runs out (#575: the main thread sat 5 s in nvnSyncWait) is logged with the
+        // fence values, to tell a fence the GPU never finished from one that was queued and never submitted.
+        if (!ok && timeout_ns >= 1000000000ull)
+            rt_log("vk: fence wait for %llu timed out after %.1f s (done %llu, issued %llu, reserved %llu)",
+                   (unsigned long long)value, (kern_now_ns() - t0) / 1e9, (unsigned long long)done,
+                   (unsigned long long)issued, (unsigned long long)reserved);
     }
     plat_mutex_unlock(&st_lock);
     return ok;
@@ -987,7 +1017,7 @@ void vk_sync_shutdown(void) {
         perf_gpu_stats = NULL;
         if (c && ts_pool) vkDestroyQueryPool(c->device, ts_pool, NULL);
         ts_pool = VK_NULL_HANDLE;
-        if (c && mk_pool) vkDestroyQueryPool(c->device, mk_pool, NULL);   // TOTK_PASS_GPU marks
+        if (c && mk_pool) vkDestroyQueryPool(c->device, mk_pool, NULL);   // DKB_PASS_GPU marks
         mk_pool = VK_NULL_HANDLE;
         ts_state = 0;
         ts_last_end = 0;

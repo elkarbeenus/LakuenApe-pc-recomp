@@ -2,10 +2,10 @@
 
 A front end over the CLI (docs/installer.md): it collects the game files, the keys file path, the game language and the
 install folder, runs `python -m installer ...` as a subprocess and shows its JSON events. Decisions live in guilogic.py;
-this file only draws. The window text is in installer/text/<en|ru>.json under "ui.*" and "launcher.*" ids.
+this file only draws. The window text is in installer/text/<en|ru|zh>.json under "ui.*" and "launcher.*" ids.
 
-    --selftest [--shots DIR]   build every screen in both languages and close by itself (PNG per screen with --shots)
-    --lang en|ru               window language (default: the Windows display language)
+    --selftest [--shots DIR]   build every screen in each language and close by itself (PNG per screen with --shots)
+    --lang en|ru|zh            window language (default: the Windows display language)
 
 Started by the launcher (installer/launcher/launcher.c: --base <DKB-Recomp> --launcher <exe>) the window also has a
 home screen: Play, the release check at start (off with the screen's tick box, --no-update-check or
@@ -32,17 +32,22 @@ try:
 except ImportError:
     ImageGrab = None
 
+from . import amiibo
+from . import bananza
 from . import device
+from . import dlss
 from . import fsr4
 from . import ini
 from . import launch
 from . import layout as layouts
 from . import power
 from . import update
-from .guilogic import (DKB_STEP_ORDER, DONE, FAILED, NO_NATIVE, PENDING, RUNNING, SKIPPED, UI_LANGUAGES, Catalog, Form,
-                       Launcher, Model, Process, Settings, amount, default_dest, default_game_language, describe_event,
-                       install_state, native_pick, parse_line, play_command, previous_version, release_page,
-                       update_status, windows_ui_language)
+from .runner import InstallError
+from .guilogic import (DKB_STEP_ORDER, DONE, FAILED, GAME_EXE, NO_NATIVE, PENDING, RUNNING, SKIPPED, UI_LANGUAGES, Catalog,
+                       Form, Launcher, Model, Process, Settings, amount, default_dest, default_game_language,
+                       describe_event, install_state, libraries_failed, native_pick, parse_line, play_command,
+                       previous_version, release_page, run_precompile, update_status, warm_command, windows_ui_language,
+                       _run_precompile_proc)
 
 POLL_MS = 100
 GLYPH = {PENDING: '\u25cb', RUNNING: '\u25b6', DONE: '\u2714', SKIPPED: '\u2013', FAILED: '\u2716'}
@@ -105,6 +110,7 @@ def apply_theme(root, ui_font):
                     bordercolor=BANANA)
     style.configure('Err.TLabel', foreground=RED_TEXT)
     style.configure('Warn.TLabel', foreground=BANANA)
+    style.configure('Link.TLabel', foreground=MUTED, font=(ui_font, 9, 'underline'))
     style.configure('Version.TLabel', background=FRAME, foreground=MUTED)
     style.configure('Muted.TLabel', foreground=MUTED)   # the launcher's play time
     return style
@@ -152,6 +158,9 @@ def fix_dpi_awareness():
         set_context(ctypes.c_void_p(-4))   # PER_MONITOR_AWARE_V2; an already configured process keeps its context
 
 
+SUPPORT_URL = 'https://ko-fi.com/lucasblippng'   # fixed: never user or remote data, so webbrowser may open it directly
+
+
 def open_page(url):
     """A release page in the browser. Only a https://github.com/ link (guilogic.release_page): the link comes from
     GitHub's answer, and webbrowser hands anything else, a file path too, to the shell to open."""
@@ -170,6 +179,16 @@ class App:
         self.update_line = (('ui.update_checking' if check_updates else 'ui.update_off'), {})
         self.update_offered = False
         self.update_stop = threading.Event()
+        self.precompile_stop = threading.Event()
+        self.precompile_running = False
+        self.precompile_after = None
+        self.precompile_closing = False
+        self.precompile_skip = False
+        self.precompile_dest = ''
+        self.precompile_return_screen = 'form'
+        self.precompile_step = ('', {})
+        self.precompile_fraction = None
+        self.precompile_failure = None
         self.cat = Catalog(ui_lang, game)
         self.model = Model(DKB_STEP_ORDER if game == 'bananza' else None)
         self.process = None
@@ -181,6 +200,8 @@ class App:
         self.vars['lang'] = tk.StringVar()
         self.fsr4_var = tk.BooleanVar(value=False)   # Bananza: AMD FSR 4 wanted
         self.fsr4_accepted = False                   # the license of fsr4.TAG was accepted in this window
+        self.dlss_var = tk.BooleanVar(value=False)   # Bananza: NVIDIA DLSS wanted
+        self.dlss_accepted = False                   # the license of dlss.TAG was accepted in this window
         self.in_place_var = tk.BooleanVar(value=False)   # Bananza: read the RomFS folder in place, no packed copy
         self.in_place_touched = False                    # ticked or cleared here: the install's record no longer sets it
         self.lang_code = default_game_language(ui_lang)
@@ -197,6 +218,8 @@ class App:
             root.iconphoto(True, self.icon)
         root.protocol('WM_DELETE_WINDOW', self.on_close)
         self.ui_font = 'Segoe UI' if os.name == 'nt' else 'DejaVu Sans'
+        if self.cat.lang == 'zh' and os.name == 'nt':   # Segoe UI draws Chinese through a fallback Tk cannot
+            self.ui_font = 'Microsoft YaHei UI'
         self.mono_font = 'Consolas' if os.name == 'nt' else 'DejaVu Sans Mono'
         apply_theme(root, self.ui_font)
 
@@ -216,14 +239,20 @@ class App:
         sw = ttk.Frame(top, style='Header.TFrame')
         sw.pack(side='right')
         self.ui_var = tk.StringVar(value=self.cat.lang)
+        labels = {'zh': '中文'}   # the codes are Latin; Chinese reads better as itself
         for code in UI_LANGUAGES:
-            ttk.Radiobutton(sw, text=code.upper(), value=code, variable=self.ui_var, style='Toolbutton',
-                            command=self.switch_language).pack(side='left', padx=1)
+            ttk.Radiobutton(sw, text=labels.get(code, code.upper()), value=code, variable=self.ui_var,
+                            style='Toolbutton', command=self.switch_language).pack(side='left', padx=1)
         tk.Frame(root, height=4, bg=RED).pack(fill='x')   # the DK tie's red under the strip
         self.body = ttk.Frame(root, padding=PAD)
         self.body.pack(fill='both', expand=True)
+        support = self.label(self.body, 'ui.support', style='Link.TLabel')
+        support.configure(cursor='hand2')
+        support.bind('<Button-1>', lambda _e: webbrowser.open(SUPPORT_URL))
+        support.pack(side='bottom', anchor='e')
+        self.amiibo_rows = []                      # (label, folder getter) of each amiibo row, for refresh_amiibo
         self.frames = {'form': self.build_form(), 'run': self.build_run(), 'finish': self.build_finish(),
-                       'launch': self.build_launch()}
+                       'precompile': self.build_precompile(), 'launch': self.build_launch()}
         if launcher:
             self.run_args.setdefault('temp', launcher.temp)
             self.frames.update(home=self.build_home(), update=self.build_update())
@@ -316,6 +345,7 @@ class App:
         self.refresh_form()
         self.refresh_run()
         self.refresh_finish()
+        self.refresh_precompile()
         if self.launcher:
             self.refresh_home()
             self.refresh_update()
@@ -419,8 +449,16 @@ class App:
             self.fsr4_box = ttk.Checkbutton(f, variable=self.fsr4_var, command=self.toggle_fsr4)
             self.bind_text(self.fsr4_box, 'text', 'dkb.ui.fsr4')
             self.fsr4_box.pack(anchor='w', pady=(8, 0))
+            self.dlss_box = ttk.Checkbutton(f, variable=self.dlss_var, command=self.toggle_dlss)
+            self.bind_text(self.dlss_box, 'text', 'dkb.ui.dlss')
+            self.dlss_box.pack(anchor='w', pady=(8, 0))
         self.update_hint = ttk.Label(f, wraplength=620, justify='left')
         self.update_hint.pack(anchor='w', pady=(8, 0))
+        # Shown once the install folder holds an installation (refresh_form): the setup window opened by the Linux
+        # AppImage or the setup zip has no home screen, so the form is where the player finds it.
+        self.form_amiibo = None
+        if self.game == 'bananza':
+            self.form_amiibo = self.amiibo_row(f, lambda: self.vars['dest'].get().strip())
         self.form_error = ttk.Label(f, style='Err.TLabel', wraplength=620, justify='left')
         self.form_error.pack(anchor='w', pady=(8, 0))
         if self.game != 'bananza':
@@ -487,6 +525,11 @@ class App:
         self.finish_steps.pack(fill='x', pady=(0, 8))
         self.finish_notice = self.notice(f)
         self.finish_notice.pack(fill='x', pady=(8, 0))
+        self.finish_build = ttk.Frame(f)
+        self.finish_build_text = ttk.Label(self.finish_build, wraplength=520, justify='left')
+        self.finish_build_text.pack(side='left')
+        self.button(self.finish_build, 'ui.delete_build', self.delete_build).pack(side='right')
+        self.uninstall_button = self.button(bar, 'ui.uninstall', self.uninstall)
         self.play_after = self.button(bar, 'ui.play', lambda: self.play(self.model.dest), style='Accent.TButton')
         return f
 
@@ -506,6 +549,8 @@ class App:
         self.home_text.pack(anchor='w', pady=(8, 0))
         self.home_tools = ttk.Label(f, wraplength=620, justify='left', foreground=MUTED)
         self.home_tools.pack(anchor='w', pady=(4, 0))
+        if self.game == 'bananza':
+            self.amiibo_row(f, lambda: self.settings.dest).pack(fill='x', pady=(10, 0))
         self.update_box = ttk.Frame(f)
         self.update_box.pack(fill='both', expand=True, pady=(14, 0))
         self.update_text = ttk.Label(self.update_box, wraplength=620, justify='left', style='Warn.TLabel')
@@ -548,6 +593,136 @@ class App:
         self.update_closing = False                # the window was closed during it: it closes when the worker ends
         return f
 
+    def build_precompile(self):
+        f = ttk.Frame(self.body)
+        bar = ttk.Frame(f)
+        bar.pack(side='bottom', fill='x', pady=(12, 0))
+        self.precompile_cancel = self.button(bar, 'ui.cancel', self.cancel_precompile)
+        self.precompile_cancel.pack(side='right')
+        self.precompile_skip_btn = self.button(bar, 'ui.skip_and_play', self.skip_precompile)
+        self.precompile_back = self.button(bar, 'ui.back', self.back_from_precompile)
+        self.precompile_play_anyway = self.button(bar, 'ui.play_anyway', lambda: self.launch_game(self.precompile_dest),
+                                                  style='Accent.TButton')
+        self.precompile_title = self.label(f, 'ui.precompile_title', style='Title.TLabel', wraplength=620, justify='left')
+        self.precompile_title.pack(anchor='w')
+        self.precompile_note = self.label(f, 'ui.precompile_note', wraplength=620, justify='left')
+        self.precompile_note.pack(anchor='w', pady=(6, 4))
+        self.precompile_phase = ttk.Label(f, wraplength=620, justify='left')
+        self.precompile_phase.pack(anchor='w', pady=(8, 4))
+        self.precompile_bar = ttk.Progressbar(f, mode='indeterminate', maximum=1000)
+        self.precompile_bar.pack(fill='x', pady=(4, 6))
+        self.precompile_error = ttk.Label(f, style='Err.TLabel', wraplength=620, justify='left')
+        self.precompile_error.pack(anchor='w', pady=(8, 0))
+        return f
+
+    def refresh_precompile(self):
+        sid, params = self.precompile_step
+        self.precompile_phase.configure(text=self.cat(sid, **params) if sid else '')
+        if self.precompile_failure:
+            self.precompile_error.configure(text=self.cat('ui.precompile_failed', detail=self.precompile_failure))
+        else:
+            self.precompile_error.configure(text='')
+        frac = self.precompile_fraction
+        if self.precompile_running and frac is None:
+            if str(self.precompile_bar.cget('mode')) != 'indeterminate':
+                self.precompile_bar.configure(mode='indeterminate')
+                self.precompile_bar.start(15)
+        else:
+            if str(self.precompile_bar.cget('mode')) == 'indeterminate':
+                self.precompile_bar.stop()
+                self.precompile_bar.configure(mode='determinate')
+            self.precompile_bar.configure(value=(frac or 0.0) * 1000)
+        for btn in (self.precompile_cancel, self.precompile_skip_btn, self.precompile_back, self.precompile_play_anyway):
+            btn.pack_forget()
+        if self.precompile_running:
+            self.precompile_cancel.pack(side='right')
+            self.precompile_cancel.state(['!disabled'])
+            self.precompile_skip_btn.pack(side='right', padx=(0, 8))
+            self.precompile_skip_btn.state(['!disabled'])
+        elif self.precompile_failure:
+            self.precompile_back.pack(side='left')
+            self.precompile_play_anyway.pack(side='right')
+        self.fit()
+
+    def show_precompile_if_busy(self):
+        if self.precompile_running and self.screen != 'precompile':
+            self.refresh_precompile()
+            self.show('precompile')
+
+    def enter_precompile_phase(self, phase):
+        if not self.precompile_running:
+            return
+        self.precompile_step = (f'ui.precompile_{phase}', {})
+        self.precompile_fraction = None
+        self.show_precompile_if_busy()
+        self.refresh_precompile()
+
+    def update_precompile_progress(self, done, total):
+        if not self.precompile_running:
+            return
+        if done is not None and total:
+            self.precompile_step = ('ui.precompile_warm_count', {'done': done, 'total': total})
+            self.precompile_fraction = max(0.0, min(1.0, done / total))
+        else:
+            self.precompile_fraction = None
+        self.refresh_precompile()
+
+    def cancel_precompile(self):
+        if not self.precompile_running:
+            return
+        self.precompile_cancel.state(['disabled'])
+        self.precompile_skip_btn.state(['disabled'])
+        self.precompile_stop.set()
+
+    def skip_precompile(self):
+        if not self.precompile_running:
+            return
+        self.precompile_skip = True
+        self.precompile_cancel.state(['disabled'])
+        self.precompile_skip_btn.state(['disabled'])
+        self.precompile_stop.set()
+
+    def precompile_failed(self, detail):
+        self.precompile_running = False
+        self.precompile_failure = detail or 'unknown error'
+        self.set_play_enabled(True)
+        self.refresh_precompile()
+        self.show('precompile')
+
+    def back_from_precompile(self):
+        self.precompile_failure = None
+        self.precompile_bar.stop()
+        if self.launcher and self.precompile_return_screen == 'home' and install_state(self.settings.dest):
+            self.show_home()
+        else:
+            target = self.precompile_return_screen if self.precompile_return_screen in self.frames else 'form'
+            self.show(target)
+
+    def set_play_enabled(self, enabled):
+        flag = ['!disabled'] if enabled else ['disabled']
+        if hasattr(self, 'play_button'):
+            self.play_button.state(flag)
+        if hasattr(self, 'play_after'):
+            self.play_after.state(flag)
+
+    def finish_precompile(self, status, detail):
+        self.precompile_running = False
+        if self.precompile_after:
+            self.root.after_cancel(self.precompile_after)
+            self.precompile_after = None
+        self.precompile_bar.stop()
+        self.set_play_enabled(True)
+        if self.precompile_closing:
+            self.root.destroy()
+            return
+        if self.precompile_skip or status in ('ready', 'ok'):
+            self.launch_game(self.precompile_dest)
+            return
+        if status == 'cancelled':
+            self.back_from_precompile()
+            return
+        self.precompile_failed(detail)
+
     def show_home(self):
         self.refresh_home()
         self.show('home')
@@ -558,6 +733,7 @@ class App:
         state = install_state(self.settings.dest)
         self.home_title.configure(text=self.cat('ui.home_ready' if state == 'ready' else 'ui.home_unfinished'))
         self.home_text.configure(text=self.cat('ui.home_text', dest=self.settings.dest))
+        self.refresh_amiibo()
         self.home_tools.configure(text=self.cat('ui.home_tools', version=self.layout.release, base=self.launcher.base))
         self.play_button.state(['!disabled' if state == 'ready' else 'disabled'])
         id, params = self.update_line
@@ -753,7 +929,7 @@ class App:
             self.update_error.configure(text='')
         self.fit()
 
-    def play(self, dest):
+    def launch_game(self, dest):
         """The built game, started from its folder; the launcher closes (an update needs the game closed)."""
         if not dest or install_state(dest) != 'ready':
             return
@@ -765,6 +941,77 @@ class App:
             messagebox.showerror(self.cat('ui.title'), f'{play_command(dest)[0]}: {e}')
             return
         self.root.destroy()
+
+    # ---- amiibo files (Bananza) ----------------------------------------------------------------------------------
+
+    def amiibo_row(self, parent, dest):
+        """A row for the player's own amiibo tag files (installer/amiibo.py): how many the game folder holds, and
+        buttons that copy more in or open the folder. dest() gives the game folder at the time of the click; the caller
+        packs the row."""
+        row = ttk.Frame(parent)
+        text = ttk.Label(row, wraplength=300, justify='left')
+        text.pack(side='left')
+        self.button(row, 'dkb.ui.amiibo_open', lambda: self.open_amiibo(dest())).pack(side='right')
+        adders = (('dkb.ui.amiibo_add_folder', self.add_amiibo_folder),
+                  ('dkb.ui.amiibo_add_files', self.add_amiibo_files))
+        for id, act in adders:
+            self.button(row, id, lambda act=act: act(dest())).pack(side='right', padx=(0, 8))
+        self.amiibo_rows.append((text, dest))
+        return row
+
+    def refresh_amiibo(self):
+        for text, dest in self.amiibo_rows:
+            if dest():
+                text.configure(text=self.cat('dkb.ui.amiibo_count', n=amiibo.count(dest())))
+
+    def amiibo_done(self, dest, copied, skipped):
+        self.refresh_amiibo()
+        id = 'dkb.ui.amiibo_added' if copied or not skipped else 'dkb.ui.amiibo_none'
+        messagebox.showinfo(self.cat('ui.title'), self.cat(id, n=copied, skipped=skipped, folder=amiibo.folder(dest)))
+
+    def add_amiibo_files(self, dest):
+        types = [(self.cat('dkb.ui.type_amiibo'), '*.bin *.nfc'), (self.cat('ui.type_all'), '*.*')]
+        paths = filedialog.askopenfilenames(title=self.cat('dkb.ui.amiibo_add_files'), filetypes=types)
+        if paths and dest:
+            self.amiibo_done(dest, *amiibo.add_files(dest, paths))
+
+    def add_amiibo_folder(self, dest):
+        path = filedialog.askdirectory(title=self.cat('dkb.ui.amiibo_add_folder'), mustexist=True)
+        if path and dest:
+            self.amiibo_done(dest, *amiibo.add_folder(dest, path))
+
+    def open_amiibo(self, dest):
+        if dest:
+            amiibo.folder(dest).mkdir(parents=True, exist_ok=True)
+            self.open_path(str(amiibo.folder(dest)))
+    def play(self, dest):
+        """Precompile missing shader pipelines if needed, then start the built game."""
+        if not dest or install_state(dest) != 'ready' or self.process or getattr(self, 'update_running', False) or self.precompile_running:
+            return
+        if self.game != 'bananza':
+            self.launch_game(dest)
+            return
+        self.precompile_stop.clear()
+        self.precompile_running = True
+        self.precompile_closing = False
+        self.precompile_skip = False
+        self.precompile_dest = dest
+        self.precompile_return_screen = self.screen or ('home' if self.launcher else 'finish')
+        self.precompile_step = ('ui.precompile_checking', {})
+        self.precompile_fraction = None
+        self.precompile_failure = None
+        self.set_play_enabled(False)
+        self.precompile_after = self.root.after(500, self.show_precompile_if_busy)
+
+        def work():
+            status, detail = run_precompile(
+                dest, layout=self.layout,
+                on_phase=lambda phase: self.later(self.enter_precompile_phase, phase),
+                on_progress=lambda done, total: self.later(self.update_precompile_progress, done, total),
+                cancelled=self.precompile_stop)
+            self.later(self.finish_precompile, status, detail)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def open_path(self, dest):
         if dest and Path(dest).is_dir():
@@ -780,7 +1027,7 @@ class App:
         return Form(base=self.vars['base'].get(), update=self.vars['update'].get(), keys=self.vars['keys'].get(),
                     lang=self.selected_lang(), dest=self.vars['dest'].get(), game=self.game,
                     exefs=self.vars['exefs'].get(), romfs=self.vars['romfs'].get(), package=self.vars['package'].get(),
-                    nup=self.vars['nup'].get(), fsr4=self.fsr4_choice(), romfs_in_place=self.in_place_var.get())
+                    nup=self.vars['nup'].get(), fsr4=self.fsr4_choice(), dlss=self.dlss_choice(), romfs_in_place=self.in_place_var.get())
 
     # AMD FSR 4 (installer/fsr4.py). Ticking the box shows AMD's license of the pinned release, fetched from AMD's
     # repository; only "I accept" leaves it ticked. A folder whose setup recorded that release starts ticked.
@@ -795,21 +1042,42 @@ class App:
             return 'accept' if self.fsr4_accepted else ''
         return 'off' if self.fsr4_recorded() else ''
 
+    def dlss_recorded(self):
+        state = Form(dest=self.vars['dest'].get(), game=self.game).installed_state()
+        return bool(state) and state.get('dlss') == dlss.TAG
+
+    def dlss_choice(self):   # as fsr4_choice, for NVIDIA DLSS
+        if self.game != 'bananza' or os.name != 'nt':
+            return ''
+        if self.dlss_var.get():
+            return 'accept' if self.dlss_accepted else ''
+        return 'off' if self.dlss_recorded() else ''
+
     def toggle_fsr4(self):
         if not self.fsr4_var.get() or self.fsr4_accepted or self.fsr4_recorded():
             return
         self.fsr4_var.set(False)   # ticked only by "I accept"
+        self.license_window(fsr4, 'fsr4', self.fsr4_var, 'fsr4_accepted')
+
+    def toggle_dlss(self):
+        if not self.dlss_var.get() or self.dlss_accepted or self.dlss_recorded():
+            return
+        self.dlss_var.set(False)
+        self.license_window(dlss, 'dlss', self.dlss_var, 'dlss_accepted')
+
+    def license_window(self, mod, key, var, accepted_attr):
+        """Shows the license of mod.TAG (mod.license_text) and ticks var, setting accepted_attr, only on "I accept"."""
         win = tk.Toplevel(self.root)
-        win.title(self.cat('dkb.ui.fsr4_title'))
+        win.title(self.cat(f'dkb.ui.{key}_title'))
         win.configure(bg=BARK)
         win.transient(self.root)
         win.grab_set()
         bar = ttk.Frame(win)
         bar.pack(side='bottom', fill='x', padx=12, pady=12)
-        accept = ttk.Button(bar, text=self.cat('dkb.ui.fsr4_accept'), style='Accent.TButton', state='disabled')
+        accept = ttk.Button(bar, text=self.cat(f'dkb.ui.{key}_accept'), style='Accent.TButton', state='disabled')
         accept.pack(side='right')
-        ttk.Button(bar, text=self.cat('dkb.ui.fsr4_decline'), command=win.destroy).pack(side='right', padx=(0, 8))
-        ttk.Label(win, text=self.cat('dkb.ui.fsr4_intro', release=fsr4.TAG), wraplength=640,
+        ttk.Button(bar, text=self.cat(f'dkb.ui.{key}_decline'), command=win.destroy).pack(side='right', padx=(0, 8))
+        ttk.Label(win, text=self.cat(f'dkb.ui.{key}_intro', release=mod.TAG), wraplength=640,
                   justify='left').pack(anchor='w', padx=12, pady=(12, 8))
         box = ttk.Frame(win)
         box.pack(fill='both', expand=True, padx=12)
@@ -819,14 +1087,14 @@ class App:
         text.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right', fill='y')
         text.pack(side='left', fill='both', expand=True)
-        text.insert('end', self.cat('dkb.ui.fsr4_loading'))
+        text.insert('end', self.cat(f'dkb.ui.{key}_loading'))
         text.configure(state='disabled')
         result = {}
 
         def fetch():   # a worker thread: Tk is touched only from show(), which waits for result
             try:
-                result['text'] = fsr4.license_text()
-            except fsr4.FetchError as error:
+                result['text'] = mod.license_text()
+            except mod.FetchError as error:
                 result['error'] = error.args[1]
             except Exception as error:   # anything else must not leave the window loading with Accept disabled
                 result['error'] = f'{type(error).__name__}: {error}'
@@ -843,12 +1111,12 @@ class App:
                 text.insert('end', result['text'])
                 accept.configure(state='normal')
             else:
-                text.insert('end', self.cat('dkb.ui.fsr4_fetch_failed', detail=result['error'], url=fsr4.PAGE))
+                text.insert('end', self.cat(f'dkb.ui.{key}_fetch_failed', detail=result['error'], url=mod.PAGE))
             text.configure(state='disabled')
 
         def accepted():
-            self.fsr4_accepted = True
-            self.fsr4_var.set(True)
+            setattr(self, accepted_attr, True)
+            var.set(True)
             win.destroy()
 
         accept.configure(command=accepted)
@@ -860,6 +1128,8 @@ class App:
         state = form.installed_state()
         if self.game == 'bananza' and not self.fsr4_accepted:
             self.fsr4_var.set(bool(state) and state.get('fsr4') == fsr4.TAG)
+        if self.game == 'bananza' and not self.dlss_accepted:
+            self.dlss_var.set(bool(state) and state.get('dlss') == dlss.TAG)
         if self.game == 'bananza' and not self.in_place_touched:
             self.in_place_var.set(bool(state) and bool(state.get('sources', {}).get('romfs_in_place')))
         if state is not None:
@@ -869,6 +1139,12 @@ class App:
                 self.vars['lang'].set(self.lang_label(recorded))
         else:
             self.update_hint.configure(text='')
+        if self.form_amiibo is not None:
+            if state is not None:
+                self.refresh_amiibo()
+                self.form_amiibo.pack(fill='x', pady=(8, 0), after=self.update_hint)
+            else:
+                self.form_amiibo.pack_forget()
         self.fit()
 
     def pick_file(self, name, pick_id):
@@ -1074,6 +1350,12 @@ class App:
             self.process.cancel()
 
     def on_close(self):
+        if self.precompile_running:
+            if not self.precompile_closing and messagebox.askyesno(self.cat('ui.title'),
+                                                                   self.cat('ui.confirm_cancel_precompile')):
+                self.precompile_closing = True
+                self.precompile_stop.set()
+            return
         if self.launcher and self.update_running:
             # The download stops at its next block and its .part file is deleted (update.fetch_to); an unpack is not
             # cut half way, and a finished one starts nothing. The window closes when the worker is done.
@@ -1113,7 +1395,7 @@ class App:
         self.launch_update_buttons = ttk.Frame(self.launch_update_box)
         self.launch_update_buttons.pack(anchor='w')
         # One question at a time, one button each: Play at the bottom is always the way to play without updating.
-        self.button(self.launch_update_buttons, 'ui.update_now', self.do_update, style='Accent.TButton').pack(side='left')
+        self.button(self.launch_update_buttons, 'ui.self_update_now', self.do_update, style='Accent.TButton').pack(side='left')
         self.outdated_box = ttk.Frame(f)   # packed when the game in the folder is older than this setup
         self.outdated_text = ttk.Label(self.outdated_box, style='Warn.TLabel', wraplength=620, justify='left')
         self.outdated_text.pack(anchor='w', pady=(0, 6))
@@ -1169,7 +1451,7 @@ class App:
         """A newer release asks before anything starts; without one ('none', or 'offline' when the check could not
         reach GitHub) the screen says so, and --play starts the game at once."""
         if not isinstance(info, dict):
-            self.bind_text(self.launch_note, 'text', 'ui.update_check_failed' if info == 'offline' else 'ui.update_none',
+            self.bind_text(self.launch_note, 'text', 'ui.self_update_check_failed' if info == 'offline' else 'ui.self_update_none',
                            version=self.layout.release)
             if self.play_now:
                 self.play_or_ask()
@@ -1179,7 +1461,7 @@ class App:
         # one about the install: the player sees a single update.
         self.outdated_box.pack_forget()
         self.install_outdated = False
-        self.bind_text(self.launch_update_text, 'text', 'ui.update_found', tag=info['tag_name'],
+        self.bind_text(self.launch_update_text, 'text', 'ui.self_update_found', tag=info['tag_name'],
                        version=launch.plain(self.layout.release))
         self.launch_update_box.pack(anchor='w', fill='x', pady=(4, 4), before=self.launch_note)
         self.root.deiconify()
@@ -1202,11 +1484,11 @@ class App:
         tag = info['tag_name']
 
         def progress(done, total):
-            text = self.cat('ui.update_downloading', tag=tag, done=f'{done / 1e6:.0f}', total=f'{total / 1e6:.0f}')
+            text = self.cat('ui.self_update_downloading', tag=tag, done=f'{done / 1e6:.0f}', total=f'{total / 1e6:.0f}')
             self.root.after(0, lambda: self.launch_note.configure(text=text))
         try:
             new = launch.download_update(info, launch.update_folder(image), progress)
-            self.root.after(0, lambda: self.launch_note.configure(text=self.cat('ui.update_starting')))
+            self.root.after(0, lambda: self.launch_note.configure(text=self.cat('ui.self_update_starting')))
             launch.start_updated(new, self.launch_dest)
             self.root.after(500, self.root.destroy)
         except Exception as e:   # the player keeps the version that works
@@ -1214,7 +1496,7 @@ class App:
             self.root.after(0, self.appimage_update_failed, detail)
 
     def appimage_update_failed(self, detail):
-        self.launch_note.configure(text=self.cat('ui.update_failed', detail=detail))
+        self.launch_note.configure(text=self.cat('ui.self_update_failed', detail=detail))
         for w in self.launch_update_buttons.winfo_children():
             w.state(['!disabled'])
         self.launch_play.state(['!disabled'])
@@ -1316,12 +1598,57 @@ class App:
             self.open_button.state(['!disabled'])
         else:
             self.open_button.state(['disabled' if not Path(m.dest or '.').is_dir() else '!disabled'])
+        self.refresh_build()
         # Upstream's Play button belongs to its own launcher (--base). Without one, the AppImage's finish_play
         # (shown in poll) starts the game and counts the play time, so only one Play button is ever visible.
         if result == 'ok' and self.game == 'bananza' and self.launcher and install_state(m.dest or '') == 'ready':
             self.play_after.pack(side='right', padx=(0, 8))
+            self.uninstall_button.pack(side='left', padx=(8, 0))
         else:
             self.play_after.pack_forget()
+            self.uninstall_button.pack_forget()
+
+    def build_folder(self):
+        """The kept work folder of the Bananza install just made, or None when there is none."""
+        if self.game != 'bananza' or not self.model.dest:
+            return None
+        try:
+            folder = bananza.work_folder(Path(self.model.dest).resolve(), self.run_args.get('temp'), self.layout.temp)
+        except InstallError:
+            return None
+        return folder if folder.is_dir() else None
+
+    def refresh_build(self):
+        folder = self.build_folder()
+        if folder is None:
+            self.finish_build.pack_forget()
+            return
+        self.finish_build_text.configure(text=self.cat('ui.build_kept', path=folder,
+                                                       size=f'{bananza.folder_size(folder) / 2**30:.1f} GB'))
+        self.finish_build.pack(fill='x', pady=(8, 0))
+
+    def delete_build(self):
+        try:
+            bananza.clean(Path(self.model.dest), self.run_args.get('temp'), self.layout.temp)
+        except InstallError as e:
+            self.finish_build_text.configure(text=self.cat(e.id, **e.params))
+            return
+        self.refresh_build()
+
+    def uninstall(self):
+        dest = Path(self.model.dest)
+        title = self.cat('ui.title')
+        if not messagebox.askyesno(title, self.cat('ui.uninstall_confirm', path=dest)):
+            return
+        saves = messagebox.askyesno(title, self.cat('ui.uninstall_saves'), default='no')
+        try:
+            bananza.uninstall(dest, self.run_args.get('temp'), self.layout.temp, keep_saves=not saves)
+        except InstallError as e:
+            messagebox.showerror(title, self.cat(e.id, **e.params))
+            return
+        self.refresh_build()
+        self.play_after.pack_forget()
+        self.uninstall_button.pack_forget()
 
     def back(self):
         """From the finish screen: the launcher's home when the folder is built, else the form."""
@@ -1382,7 +1709,7 @@ def grab(root, path):
 
 
 def selftest(layout, shots=None, game='totk'):
-    """Every screen in both languages; the window closes itself. Returns 0 when nothing raised."""
+    """Every screen in every language; the window closes itself. Returns 0 when nothing raised."""
     fix_tcl_paths()
     fix_dpi_awareness()
     root = tk.Tk()
@@ -1423,7 +1750,22 @@ def selftest(layout, shots=None, game='totk'):
         app.show_offer(None, 'no answer')
         app.show_home()
         shot(f'home-offline-{tag}')
-        return all(app.cat(i) != i for i in ('ui.home_ready', 'ui.play', 'ui.check_updates', 'ui.updating'))
+        app.precompile_running = True
+        app.precompile_failure = None
+        app.precompile_step = ('ui.precompile_warm_count', {'done': 1024, 'total': 4096})
+        app.precompile_fraction = 0.25
+        app.refresh_precompile()
+        app.show('precompile')
+        shot(f'precompile-{tag}')
+        app.precompile_failed('exit code 1')
+        shot(f'precompile-failed-{tag}')
+        app.precompile_running = False
+        app.precompile_failure = None
+        keys = ('ui.home_ready', 'ui.play', 'ui.check_updates', 'ui.updating', 'ui.precompile_title',
+                'ui.precompile_note', 'ui.precompile_checking', 'ui.precompile_census', 'ui.precompile_translate',
+                'ui.precompile_pack', 'ui.precompile_warm', 'ui.precompile_warm_count', 'ui.precompile_failed',
+                'ui.play_anyway', 'ui.skip_and_play', 'ui.confirm_cancel_precompile')
+        return all(app.cat(i) != i for i in keys)
 
     def shot(name):
         root.update()
@@ -1557,7 +1899,54 @@ def start_launcher(args, layout):
     return launcher
 
 
+def play_now(dest, layout=None):
+    """--play: warm missing shader pipelines if needed (--warm-shaders-if-needed, progress on stdout), then start the game in dest and wait for it (#402);
+    1 when dest holds no finished install, as the Play button would stay disabled."""
+    if sys.stderr is None:   # pythonw.exe started with no handles
+        sys.stdout = sys.stderr = open(os.devnull, 'w')
+    if install_state(dest) != 'ready':
+        print(f'--play: no finished install in {dest or "(no folder given or remembered)"}', file=sys.stderr)
+        return 1
+    dest_path = Path(dest)
+    if (dest_path / GAME_EXE).is_file() and (dest_path / 'shader-prepared.bin').is_file() and not libraries_failed(dest_path):
+        try:
+            _run_precompile_proc(warm_command(dest_path), dest_path, on_line=lambda line: print(line, end='', flush=True))
+        except OSError as e:
+            print(f'--play: {e}', file=sys.stderr)
+    try:
+        return subprocess.call(play_command(dest), cwd=dest)
+    except OSError as e:
+        print(f'--play: {play_command(dest)[0]}: {e}', file=sys.stderr)
+        return 1
+
+
+# Options only the command-line setup takes. DKB-Setup.exe and the Linux AppImage start this window with their own
+# arguments, so a frontend that passes one of these gets `python -m installer` (cli.py) with the whole command line
+# instead of a window that rejects it (#402).
+CLI_OPTIONS = ('--dest', '--source', '--prepare', '--nup', '--exefs', '--romfs', '--keys', '--update', '--verify', '--clean', '--uninstall')
+
+
+def prefill_form(app, args):
+    if args.dest:
+        app.vars['dest'].set(os.path.normpath(args.dest))
+    if args.source:
+        from . import cli
+        found = cli.source_inputs(args.source)   # None: neither a file nor a folder with exefs/ and romfs/; leave blank
+        for name, path in zip(('nup', 'exefs', 'romfs'), found or ()):
+            if path:
+                app.vars[name].set(os.path.normpath(path))
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    given = {a.split('=', 1)[0] for a in argv if a.startswith('--')}
+    # Only --source and/or --dest (and --lang): open the window with those fields filled in instead of running the setup.
+    prefill = bool(given & {'--source', '--dest'}) and given <= {'--source', '--dest', '--lang'}
+    if not prefill and any(a.split('=', 1)[0] in CLI_OPTIONS for a in argv):
+        if sys.stdout is None:   # pythonw.exe started with no handles: nobody reads the lines, the exit code still counts
+            sys.stdout = sys.stderr = open(os.devnull, 'w')
+        from . import cli
+        return cli.main(argv)
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--selftest', action='store_true')
     ap.add_argument('--shots', type=Path)
@@ -1567,6 +1956,8 @@ def main(argv=None):
     for name in ('package', 'toolchain', 'deps', 'ninja', 'dll-dir', 'translator', 'dotnet'):
         ap.add_argument('--' + name, type=Path)
     ap.add_argument('--jobs', type=int, default=6)
+    ap.add_argument('--source', type=Path, help='prefill the game field: a .nup file, or a folder with exefs/ and romfs/')
+    ap.add_argument('--dest', type=Path, help='prefill the install folder')
     ap.add_argument('--no-update-check', action='store_true', help='do not look for a newer release (or DKB_NO_UPDATE_CHECK=1)')
     ap.add_argument('--dest', type=Path, help='the install folder to open on (an update starts with it)')
     ap.add_argument('--auto-start', action='store_true', help='start the setup on --dest at once (after an update)')
@@ -1576,10 +1967,15 @@ def main(argv=None):
     ap.add_argument('--launcher', type=Path, help='the launcher exe that started this window')
     ap.add_argument('--after-update', action='store_true', help='started by the version before: rebuild the install folder')
     ap.add_argument('--allow-downgrade', action='store_true', help='also offer a latest release older than this one')
+    ap.add_argument('--play', nargs='?', const='', metavar='DIR',
+                    help='start the finished game in DIR (default: the install folder the launcher remembers) with no '
+                         'window, wait for it and return its exit code')
     args = ap.parse_args(argv)
     layout = layouts.find(args.root)
     if args.selftest:
         return selftest(layout, args.shots, args.game)
+    if args.play is not None:
+        return play_now(args.play or (Settings.load(args.base).dest if args.base else ''), layout=layout)
     fix_tcl_paths()
     fix_dpi_awareness()
     launcher = start_launcher(args, layout) if args.base else None
@@ -1594,6 +1990,7 @@ def main(argv=None):
                                            'play': args.play})
     if args.package:
         app.vars['package'].set(str(args.package))
+    prefill_form(app, args)
     root.mainloop()
     return 0
 

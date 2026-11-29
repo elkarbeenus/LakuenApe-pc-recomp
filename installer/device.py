@@ -85,19 +85,24 @@ def on_small_pc(root=None):
 
 
 def chosen(dest=None, env=os.environ):
-    """The profile the player set (TOTK_/DKB_DEVICE_PROFILE, else device_profile in dest's totk.ini), or None for
-    auto. The environment wins over the file, as in cfg.c."""
-    for name in ('TOTK_DEVICE_PROFILE', 'DKB_DEVICE_PROFILE'):
-        if env.get(name):
-            return env[name].lower()
+    """The profile the player set (DKB_DEVICE_PROFILE, else device_profile in dest's dkb.ini), or None for auto. The
+    environment wins over the file, as in cfg.c. Like cfg.c, an older totk.ini counts only while no dkb.ini exists, and
+    TOTK_ variables are not read any more."""
+    if env.get('DKB_DEVICE_PROFILE'):
+        return env['DKB_DEVICE_PROFILE'].lower()
     if dest:
-        try:
-            for line in (Path(dest) / 'totk.ini').read_text(encoding='utf-8', errors='replace').splitlines():
-                m = INI_KEY.match(line)
-                if m:
-                    return m.group(1).lower()
-        except OSError:
-            pass
+        for name in ('dkb.ini', 'totk.ini'):
+            path = Path(dest) / name
+            if not path.is_file():
+                continue
+            try:
+                for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+                    m = INI_KEY.match(line)
+                    if m:
+                        return m.group(1).lower()
+            except OSError:
+                pass
+            break
     return None
 
 
