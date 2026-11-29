@@ -1529,8 +1529,9 @@ class App:
         self.launch_play.state(['!disabled'])
 
     def play_or_ask(self):
-        """--play: the game at once, unless it is older than this setup, which the window then asks about."""
-        if self.install_outdated:
+        """--play: the game at once, unless it is older than this setup or its last run crashed, which the window then
+        asks about (update, or safe mode)."""
+        if self.install_outdated or (self.launch_dest and launch.last_crash(self.launch_dest)):
             self.root.deiconify()
             self.fit()
         else:
@@ -1979,7 +1980,9 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     given = {a.split('=', 1)[0] for a in argv if a.startswith('--')}
     # Only --source and/or --dest (and --lang): open the window with those fields filled in instead of running the setup.
-    prefill = bool(given & {'--source', '--dest'}) and given <= {'--source', '--dest', '--lang'}
+    # This fork's AppImage launcher starts a downloaded release with --dest and --auto-start (installer/launch.py
+    # start_updated), which opens the window on that folder too.
+    prefill = bool(given & {'--source', '--dest'}) and given <= {'--source', '--dest', '--lang', '--auto-start'}
     if not prefill and any(a.split('=', 1)[0] in CLI_OPTIONS for a in argv):
         if sys.stdout is None:   # pythonw.exe started with no handles: nobody reads the lines, the exit code still counts
             sys.stdout = sys.stderr = open(os.devnull, 'w')
@@ -1995,24 +1998,26 @@ def main(argv=None):
         ap.add_argument('--' + name, type=Path)
     ap.add_argument('--jobs', type=int, default=6)
     ap.add_argument('--source', type=Path, help='prefill the game field: a .nup file, or a folder with exefs/ and romfs/')
-    ap.add_argument('--dest', type=Path, help='prefill the install folder')
+    ap.add_argument('--dest', type=Path, help='prefill the install folder; the AppImage launcher opens on it')
     ap.add_argument('--no-update-check', action='store_true', help='do not look for a newer release (or DKB_NO_UPDATE_CHECK=1)')
-    ap.add_argument('--dest', type=Path, help='the install folder to open on (an update starts with it)')
     ap.add_argument('--auto-start', action='store_true', help='start the setup on --dest at once (after an update)')
-    ap.add_argument('--play', action='store_true', help='start the game built last time without the window, after '
-                                                        'asking about a newer release if there is one (for Steam)')
     ap.add_argument('--base', type=Path, help='the launcher folder (DKB-Recomp; launcher.c passes it)')
     ap.add_argument('--launcher', type=Path, help='the launcher exe that started this window')
     ap.add_argument('--after-update', action='store_true', help='started by the version before: rebuild the install folder')
     ap.add_argument('--allow-downgrade', action='store_true', help='also offer a latest release older than this one')
     ap.add_argument('--play', nargs='?', const='', metavar='DIR',
                     help='start the finished game in DIR (default: the install folder the launcher remembers) with no '
-                         'window, wait for it and return its exit code')
+                         'window, wait for it and return its exit code. Plain --play without the Windows launcher '
+                         '(--base) is the AppImage launcher\'s Steam mode: the game built last time, after asking about '
+                         'a newer release, with play time and safe mode')
     args = ap.parse_args(argv)
     layout = layouts.find(args.root)
     if args.selftest:
         return selftest(layout, args.shots, args.game)
-    if args.play is not None:
+    # Upstream's --play DIR, or --play under its Windows launcher: the game with no window. Plain --play elsewhere
+    # stays this fork's AppImage launcher mode below (start['play']).
+    appimage_play = args.play == '' and not args.base
+    if args.play is not None and not appimage_play:
         return play_now(args.play or (Settings.load(args.base).dest if args.base else ''), layout=layout)
     fix_tcl_paths()
     fix_dpi_awareness()
@@ -2020,12 +2025,12 @@ def main(argv=None):
     root = tk.Tk()
     tools = {name: getattr(args, name) for name in ('toolchain', 'deps', 'ninja', 'dll_dir', 'translator', 'dotnet', 'jobs')}
     check = not update.disabled(args.no_update_check) and (launcher is None or Settings.load(launcher.base).check_updates)
-    if args.play and launcher is None:
-        root.withdraw()   # shown again only for a newer release's question
+    if appimage_play:
+        root.withdraw()   # shown again only for a newer release's question or after a crash
     app = App(root, args.lang or windows_ui_language(), layout, run_args={'tools': tools}, game=args.game,
               check_updates=check, launcher=launcher,
               start=None if launcher else {'launcher': True, 'dest': args.dest, 'auto_start': args.auto_start,
-                                           'play': args.play})
+                                           'play': appimage_play})
     if args.package:
         app.vars['package'].set(str(args.package))
     prefill_form(app, args)
