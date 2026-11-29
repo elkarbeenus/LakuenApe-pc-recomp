@@ -11,6 +11,7 @@
 #include "host.h"
 #include "vk.h"
 #include "vk_dlssg.h"
+#include "vk_linux_tune.h"
 #include "platform/platform.h"
 
 static VkCtx g_vk;
@@ -593,8 +594,11 @@ static int create_device(void) {
         di.pNext = &derivatives;
     }
 #endif
+    vk_tune_before_device();   // Mesa's submit thread on RADV (vk_linux_tune.c)
     VkResult r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
     free(c);
+    // removes it again; amdgpu's peak power state on the Steam Deck
+    vk_tune_after_device(g_vk.props.vendorID, g_vk.props.deviceID, g_vk.props.deviceName);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
 #if defined(__linux__) && defined(VK_KHR_compute_shader_derivatives)
     vk_fsr4_linear_derivatives(enable_linear_derivatives);

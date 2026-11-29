@@ -56,6 +56,15 @@
 # prewarm_xlate = 8
 # Vulkan graphics pipeline library, 0 or 1. Default: on, except on AMD's driver for RDNA 1 and 2 (RX 5000 and 6000).
 # gpl = 1
+# Mesa's submit thread on RADV (Linux, this fork): auto turns it on from 12 logical processors, where the kernel
+# submission then leaves the thread that replays the game's commands; 0 leaves Mesa's default, 1 turns it on with
+# fewer processors too. A MESA_VK_ENABLE_SUBMIT_THREAD you set yourself wins. Read at start.
+# radv_submit_thread = auto
+# The GPU clock on AMD under Linux (this fork): auto holds amdgpu's peak power state while the game runs on the Steam
+# Deck's own APU when its power level is auto (a level chosen by hand or by SteamOS stays), about 1300 instead of
+# 1040 MHz; 0 leaves the clocks to the driver; peak or standard asks for that state on any AMD GPU. The driver gives
+# the level back when the game ends. Read at start.
+# gpu_clock = auto
 
 # Textures and memory.
 # ASTC texture decoding: native (the GPU's own ASTC support), gpu (a compute shader), cpu, or auto (native when the GPU
